@@ -8,6 +8,7 @@ import { createKbIngestWorker } from './workers/kb-ingest.worker';
 import { createLeadExtractWorker } from './workers/lead-extract.worker';
 import { createOutboundWorker, drainLateOutboundReceipts } from './workers/outbound.worker';
 import { startOutboundRecovery } from './workers/outbound.recovery';
+import { createChannelLifecycleWorker, startChannelLifecycleRecovery } from './workers/channel-lifecycle.worker';
 import { closeQueues } from './workers/queues';
 
 async function bootstrapWorkers(): Promise<void> {
@@ -18,6 +19,8 @@ async function bootstrapWorkers(): Promise<void> {
   const outboundWorker = createOutboundWorker();
   const kbIngestWorker = createKbIngestWorker();
   const leadExtractWorker = createLeadExtractWorker();
+  const channelLifecycleWorker = createChannelLifecycleWorker();
+  const stopChannelLifecycleRecovery = startChannelLifecycleRecovery();
   const stopOutboundRecovery = startOutboundRecovery();
   const stopAiReplyRecovery = startAiReplyRecovery();
 
@@ -27,6 +30,7 @@ async function bootstrapWorkers(): Promise<void> {
     outboundWorker,
     kbIngestWorker,
     leadExtractWorker,
+    channelLifecycleWorker,
   ];
   logger.info(
     { queues: workers.map((w) => w.name) },
@@ -38,7 +42,7 @@ async function bootstrapWorkers(): Promise<void> {
     if (shuttingDown) return;
     shuttingDown = true;
     logger.info({ signal }, 'Shutting down BullMQ workers gracefully');
-    await Promise.allSettled([stopOutboundRecovery(), stopAiReplyRecovery()]);
+    await Promise.allSettled([stopOutboundRecovery(), stopAiReplyRecovery(), stopChannelLifecycleRecovery()]);
     await Promise.allSettled(workers.map((w) => w.close()));
     await drainLateOutboundReceipts();
     await closeQueues();

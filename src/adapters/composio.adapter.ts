@@ -199,6 +199,7 @@ export class ComposioAdapter implements ChannelAdapter {
     toolkit?: string;
     expectedChannelType?: ChannelType | NormalizedChannelType;
     outboundPreflight?: boolean;
+    allowInactive?: boolean;
   }): Promise<ValidatedComposioConnection> {
     const composio = await getComposioClient();
     const composioUserId = params.workspaceId;
@@ -283,7 +284,7 @@ export class ComposioAdapter implements ChannelAdapter {
       );
     }
 
-    if (matched.status !== 'ACTIVE') {
+    if (matched.status !== 'ACTIVE' && !params.allowInactive) {
       throw new BadRequestError(
         `Composio connection is not ACTIVE (current status: ${matched.status})`,
       );
@@ -754,6 +755,7 @@ export class ComposioAdapter implements ChannelAdapter {
 
   public async ensureInboundTrigger(params: {
     workspaceId: string; connectedAccountId: string; toolkit: string;
+    beforeMutation?: () => Promise<void>;
   }): Promise<{
     triggerStatus: 'ACTIVE' | 'FAILED' | 'UNSUPPORTED'; triggerSlug: string | null;
     triggerId: string | null; triggerError: string | null;
@@ -767,6 +769,8 @@ export class ComposioAdapter implements ChannelAdapter {
         const existing = items.find((item) => !item.disabledAt) ?? items[0];
         let id = existing?.id;
         if (!existing || existing.disabledAt) {
+          await lease.checkpoint();
+          await params.beforeMutation?.();
           await lease.checkpoint();
           try {
             if (existing) {
@@ -799,7 +803,7 @@ export class ComposioAdapter implements ChannelAdapter {
     }
   }
 
-  public async disableInboundTriggers(params: { connectedAccountId: string }): Promise<{
+  public async disableInboundTriggers(params: { connectedAccountId: string; beforeMutation?: () => Promise<void> }): Promise<{
     status: 'DISABLED' | 'PARTIAL' | 'FAILED'; disabledCount: number; failedCount: number; error: string | null;
   }> {
     let disabledCount = 0;
@@ -811,6 +815,8 @@ export class ComposioAdapter implements ChannelAdapter {
         const items = (await this.listAccountTriggers(composio, params.connectedAccountId)).filter((item) => !item.disabledAt);
         for (const item of items) {
           try {
+            await lease.checkpoint();
+            await params.beforeMutation?.();
             await lease.checkpoint();
             try {
               const result = await boundedOperation(composio.triggers.disable(item.id, { signal: AbortSignal.any([lease.signal, AbortSignal.timeout(11_000)]) }), 12_000, 'Composio disable timed out');

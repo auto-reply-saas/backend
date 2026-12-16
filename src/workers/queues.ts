@@ -10,8 +10,11 @@ export const QUEUE_NAMES = {
   AI_REPLY: 'ai-reply-queue',
   OUTBOUND: 'outbound-queue',
   KB_INGEST: 'kb-ingest-queue',
+  CHANNEL_LIFECYCLE: 'channel-lifecycle-queue',
   LEAD_EXTRACT: 'lead-extract-queue',
 } as const;
+
+export interface ChannelLifecycleJobData { channelId: string }
 
 export interface InboundJobData {
   authenticatedWhatsAppStatus?: boolean;
@@ -67,6 +70,15 @@ const outboundQueueConnection = createRedisConnection('outbound-publication', {
   maxRetriesPerRequest: 1, enableOfflineQueue: false, commandTimeout: 2_000,
 });
 
+const channelLifecycleConnection = createRedisConnection('channel-lifecycle-publication', {
+  maxRetriesPerRequest: 1, enableOfflineQueue: false, commandTimeout: 2_000,
+});
+
+export const channelLifecycleQueue = new Queue<ChannelLifecycleJobData>(QUEUE_NAMES.CHANNEL_LIFECYCLE, {
+  connection: channelLifecycleConnection, prefix: BULLMQ_PREFIX, defaultJobOptions,
+});
+channelLifecycleQueue.on('error', () => undefined);
+
 export const inboundQueue = new Queue<InboundJobData>(QUEUE_NAMES.INBOUND, {
   connection: queueConnection,
   prefix: BULLMQ_PREFIX,
@@ -108,10 +120,12 @@ export async function closeQueues(): Promise<void> {
     inboundQueue.close(),
     aiReplyQueue.close(),
     outboundQueue.close(),
+    channelLifecycleQueue.close(),
     kbIngestQueue.close(),
     leadExtractQueue.close(),
   ]);
   outboundQueueConnection.disconnect();
+  channelLifecycleConnection.disconnect();
   if (queueConnection.status !== 'end') {
     await queueConnection.quit();
   }

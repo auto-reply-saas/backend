@@ -86,6 +86,22 @@ enum AiReplyGenerationStatus {
   FAILED
 }
 
+enum ChannelLifecycleIntent {
+  ACTIVATE
+  DEACTIVATE
+  DISCONNECT
+}
+
+enum ChannelLifecycleStatus {
+  QUEUED
+  RUNNING
+  RETRY
+  SUCCEEDED
+  UNSUPPORTED
+  PARTIAL
+  FAILED
+}
+
 enum TicketPriority {
   LOW
   MEDIUM
@@ -181,17 +197,41 @@ model Channel {
   encryptedConfig   String?         @db.Text
   widgetPublicKey   String?         @unique
   isActive          Boolean         @default(true)
+  disconnectedAt    DateTime?
   metadata          Json            @default("{}")
   createdAt         DateTime        @default(now())
   updatedAt         DateTime        @updatedAt
 
   workspace     Workspace      @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
   conversations Conversation[]
+  lifecycle ChannelLifecycle?
 
   @@unique([provider, externalAccountId])
   @@index([workspaceId])
   @@index([workspaceId, type])
   @@index([externalAccountId])
+}
+
+model ChannelLifecycle {
+  channelId      String                 @id
+  workspaceId    String
+  operationId    String                 @unique
+  version        Int                    @default(1)
+  desired        ChannelLifecycleIntent
+  status         ChannelLifecycleStatus @default(QUEUED)
+  requestedAt    DateTime               @default(now())
+  claimId        String?
+  leaseExpiresAt DateTime?
+  nextAttemptAt  DateTime?
+  verifyAfterAt  DateTime?
+  attemptCount   Int                    @default(0)
+  lastError      String?
+  createdAt      DateTime               @default(now())
+  updatedAt      DateTime               @updatedAt
+  channel        Channel                @relation(fields: [channelId], references: [id], onDelete: Cascade)
+
+  @@index([status, nextAttemptAt, channelId], map: "ChannelLifecycle_due_idx")
+  @@index([status, leaseExpiresAt, channelId], map: "ChannelLifecycle_lease_idx")
 }
 
 model Contact {

@@ -1,10 +1,14 @@
-import { Prisma, type Channel, type ChannelType } from '@prisma/client';
-import { ComposioAdapter } from '../../adapters/composio.adapter';
+import { Prisma, type Channel, type ChannelLifecycle, type ChannelType } from '@prisma/client';
+import type { ValidatedComposioConnection } from '../../adapters/composio.adapter';
 import { adapterRegistry } from '../../adapters/registry';
 import type { AdapterContext } from '../../adapters/types';
 import { prisma } from '../../config/db';
 import { decryptJson, encryptJson, generateRandomToken } from '../../utils/crypto';
 import { BadRequestError, ConflictError, NotFoundError } from '../../utils/errors';
+import { boundedOperation } from '../../utils/composio-trigger-lease';
+import { publishChannelLifecycle } from '../../workers/channel-lifecycle.publication';
+import { processChannelLifecycle } from './channel-lifecycle.runner';
+import { lifecycleJson, lockLifecycleChannel, readChannelIntentTime, stageChannelLifecycle } from './channel-lifecycle.state';
 import { assertChannelIdentityUpdate, channelIdentity, sameChannelIdentity } from './channel-identity';
 import type {
   CreateChannelInput,
@@ -13,8 +17,32 @@ import type {
   UpdateChannelInput,
 } from './channels.schemas';
 
-function jsonRecord(value: Prisma.JsonValue | undefined): Record<string, unknown> {
-  return value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};
+function isUniqueConflict(err: unknown): boolean {
+  return err instanceof Prisma.PrismaClientKnownRequestError && err.code === 'P2002';
+}
+
+function requestedComposioAccount(...values: unknown[]): string | undefined {
+  const ids = values.filter((v): v is string => typeof v === 'string' && Boolean(v.trim())).map((s) => s.trim());
+  if (new Set(ids).size > 1) throw new BadRequestError('Conflicting Composio account identifiers');
+  return ids[0];
+}
+
+function safeUserMetadata(value?: Record<string, unknown>): Record<string, unknown> {
+  const result = { ...value };
+  for (const key of ['triggerStatus', 'triggerId', 'triggerSlug', 'triggerError', 'triggerDisabledCount',
+    'triggerFailedCount', 'lifecycleStatus', 'lifecycleOperationId', 'lifecycleVersion', 'desiredActive']) delete result[key];
+  return result;
+}
+
+async function validateChannelAccount(workspaceId: string, input: Omit<Parameters<
+  ReturnType<typeof adapterRegistry.getComposioAdapter>['validateWorkspaceConnection']
+>[0], 'workspaceId'>): Promise<ValidatedComposioConnection> {
+  const verified = await boundedOperation(adapterRegistry.getComposioAdapter().validateWorkspaceConnection({ workspaceId, ...input }),
+    12_000, 'Composio account validation timed out');
+  if (input.connectionId && verified.connectedAccountId !== input.connectionId.trim()) {
+    throw new BadRequestError('Composio returned a different connected account');
+  }
+  return verified;
 }
 
 function sanitizeChannel(channel: Channel) {
@@ -27,6 +55,9 @@ function sanitizeChannel(channel: Channel) {
   return {
     ...safeChannel,
     hasEncryptedConfig: Boolean(channel.encryptedConfig),
+    desiredActive: typeof meta.desiredActive === 'boolean' ? meta.desiredActive : channel.isActive,
+    lifecycleStatus: typeof meta.lifecycleStatus === 'string' ? meta.lifecycleStatus : null,
+    lifecycleVersion: typeof meta.lifecycleVersion === 'number' ? meta.lifecycleVersion : null,
     composioEntityId:
       typeof meta.composioEntityId === 'string' ? meta.composioEntityId : null,
     composioConnectionId:
@@ -70,27 +101,22 @@ function formatToolkitDisplayName(toolkit: string): string {
   );
 }
 
-type ChannelTransaction = Pick<typeof prisma, "channel" | "conversation" | "$queryRaw">;
-
 export class ChannelsService {
-  // Serialize sync, PATCH and disconnect for a workspace, including remote effects.
-  private withLifecycle<T>(workspaceId: string, fn: (tx: ChannelTransaction) => Promise<T>) {
-    return prisma.$transaction(async (tx) => {
-      await tx.$queryRaw`SELECT 1 AS locked FROM pg_advisory_xact_lock(hashtextextended(${'channel-lifecycle:' + workspaceId}, 0))`;
-      return fn(tx);
-    }, { isolationLevel: 'ReadCommitted', maxWait: 10_000, timeout: 90_000 });
-  }
-
-  private async lockChannel(tx: ChannelTransaction, workspaceId: string, channelId: string) {
-    await tx.$queryRaw`SELECT "id" FROM "Channel" WHERE "id" = ${channelId} AND "workspaceId" = ${workspaceId} FOR UPDATE`;
-    const channel = await tx.channel.findFirst({ where: { id: channelId, workspaceId } });
-    if (!channel) throw new NotFoundError('Channel');
-    return channel;
+  private async reconcileCommitted(
+    workspaceId: string, staged: ChannelLifecycle, prevalidated?: ValidatedComposioConnection,
+  ) {
+    try {
+      await processChannelLifecycle(staged.channelId, { expectedOperationId: staged.operationId, prevalidated });
+    } catch {
+      // A committed intent (and any claimed attempt) is recovered by the worker.
+      await publishChannelLifecycle(staged);
+    }
+    return prisma.channel.findFirstOrThrow({ where: { id: staged.channelId, workspaceId } });
   }
 
   public async list(workspaceId: string) {
     const channels = await prisma.channel.findMany({
-      where: { workspaceId },
+      where: { workspaceId, disconnectedAt: null },
       orderBy: { createdAt: 'desc' },
     });
     return channels.map(sanitizeChannel);
@@ -98,7 +124,7 @@ export class ChannelsService {
 
   public async getById(workspaceId: string, channelId: string) {
     const channel = await prisma.channel.findFirst({
-      where: { id: channelId, workspaceId },
+      where: { id: channelId, workspaceId, disconnectedAt: null },
     });
     if (!channel) {
       throw new NotFoundError('Channel');
@@ -108,78 +134,27 @@ export class ChannelsService {
 
   public async create(workspaceId: string, input: CreateChannelInput) {
     if (input.provider === 'COMPOSIO') {
-      if (input.type === 'WEB_WIDGET') {
-        throw new BadRequestError('WEB_WIDGET channels cannot use the Composio provider');
-      }
-
-      const candidateConnectionId =
-        input.externalAccountId?.trim() ||
-        (typeof input.config.connectedAccountId === 'string'
-          ? input.config.connectedAccountId.trim()
-          : '') ||
-        (typeof input.metadata.composioConnectionId === 'string'
-          ? input.metadata.composioConnectionId.trim()
-          : '');
-
-      if (!candidateConnectionId) {
-        throw new BadRequestError(
-          'A verified Composio connectedAccountId (externalAccountId) is required',
-        );
-      }
-
-      const requestedToolkit =
-        typeof input.metadata.toolkit === 'string' ? input.metadata.toolkit : undefined;
-
-      const composioAdapter = adapterRegistry.getAdapter(
-        input.type,
-        'COMPOSIO',
-      ) as ComposioAdapter;
-
-      const validated = await composioAdapter.validateWorkspaceConnection({
-        workspaceId,
-        connectionId: candidateConnectionId,
-        toolkit: requestedToolkit,
-        expectedChannelType: input.type,
-      });
-
-      const encryptedConfig = encryptJson({
-        ...input.config,
-        composioUserId: workspaceId,
-        connectedAccountId: validated.connectedAccountId,
-        toolkit: validated.toolkit,
-      });
-
-      const metadata = {
-        ...input.metadata,
-        toolkit: validated.toolkit,
-        composioEntityId: workspaceId,
-        composioConnectionId: validated.connectedAccountId,
-        authConfigId: validated.authConfigId,
-      };
-
+      if (input.type === 'WEB_WIDGET') throw new BadRequestError('WEB_WIDGET channels cannot use the Composio provider');
+      const requestedAt = await readChannelIntentTime();
+      const connectionId = requestedComposioAccount(input.externalAccountId, input.config.connectedAccountId, input.metadata.composioConnectionId);
+      if (!connectionId) throw new BadRequestError('A verified Composio connectedAccountId is required');
+      const validated = await validateChannelAccount(workspaceId, { connectionId, expectedChannelType: input.type,
+        toolkit: typeof input.metadata.toolkit === 'string' ? input.metadata.toolkit : undefined });
       try {
-        const channel = await prisma.channel.create({
-          data: {
-            workspaceId,
-            type: input.type,
-            provider: 'COMPOSIO',
-            name: input.name,
-            externalAccountId: validated.connectedAccountId,
-            encryptedConfig,
-            widgetPublicKey: null,
-            metadata: metadata as Prisma.InputJsonValue,
-          },
+        const staged = await prisma.$transaction(async (tx) => {
+          const channel = await tx.channel.create({ data: {
+            workspaceId, type: input.type, provider: 'COMPOSIO', name: input.name,
+            externalAccountId: validated.connectedAccountId, isActive: false,
+            encryptedConfig: encryptJson({ ...input.config, composioUserId: workspaceId,
+              connectedAccountId: validated.connectedAccountId, toolkit: validated.toolkit }),
+            metadata: { ...safeUserMetadata(input.metadata), toolkit: validated.toolkit, composioEntityId: workspaceId,
+              composioConnectionId: validated.connectedAccountId, authConfigId: validated.authConfigId } as Prisma.InputJsonValue,
+          } });
+          return stageChannelLifecycle(tx, channel, 'ACTIVATE', requestedAt);
         });
-        return sanitizeChannel(channel);
+        return sanitizeChannel(await this.reconcileCommitted(workspaceId, staged, validated));
       } catch (err) {
-        if (
-          err instanceof Prisma.PrismaClientKnownRequestError &&
-          err.code === 'P2002'
-        ) {
-          throw new ConflictError(
-            'This Composio connected account is already registered to a channel',
-          );
-        }
+        if (isUniqueConflict(err)) throw new ConflictError('This Composio connected account is already registered to a channel');
         throw err;
       }
     }
@@ -223,134 +198,102 @@ export class ChannelsService {
   }
 
   public async update(workspaceId: string, channelId: string, input: UpdateChannelInput) {
-    return this.withLifecycle(workspaceId, async (tx) => {
-      const existing = await this.lockChannel(tx, workspaceId, channelId);
-      const provider = input.provider ?? existing.provider;
-      const config = existing.encryptedConfig
-        ? decryptJson<Record<string, unknown>>(existing.encryptedConfig)
-        : {};
-      const currentMeta = jsonRecord(existing.metadata);
-      const nextMeta = { ...currentMeta, ...(input.metadata ?? {}) };
-      for (const key of ['triggerStatus', 'triggerId', 'triggerSlug', 'triggerError', 'triggerFailedCount']) {
-        if (key in currentMeta) nextMeta[key] = currentMeta[key];
-        else delete nextMeta[key];
-      }
-      let nextConfig = { ...config, ...(input.config ?? {}) };
-      let externalAccountId = input.externalAccountId === undefined
-        ? existing.externalAccountId : input.externalAccountId;
-      const before = channelIdentity(existing, {
-        ...config, widgetPublicKey: config.widgetPublicKey ?? existing.widgetPublicKey,
-      });
-      const checkIdentity = async () => {
+    const snapshot = await prisma.channel.findFirst({ where: { id: channelId, workspaceId } });
+    if (!snapshot) throw new NotFoundError('Channel');
+    const requestedAt = snapshot.provider === 'COMPOSIO' ? await readChannelIntentTime() : new Date();
+    const suppliedAccount = snapshot.provider === 'COMPOSIO' ? requestedComposioAccount(
+      input.externalAccountId, input.config?.connectedAccountId, input.metadata?.composioConnectionId,
+    ) : undefined;
+    const initialConfig = snapshot.encryptedConfig ? decryptJson<Record<string, unknown>>(snapshot.encryptedConfig) : {};
+    const initialIdentity = channelIdentity(snapshot, initialConfig);
+    // Validate caller-supplied account ownership before attempting to bind it.
+    // A disable with unchanged identity needs no preflight or remote access.
+    const prevalidated = suppliedAccount && suppliedAccount !== initialIdentity.adapterAccountId && input.isActive !== false
+      ? await validateChannelAccount(workspaceId, {
+        connectionId: suppliedAccount, expectedChannelType: snapshot.type,
+        toolkit: typeof input.metadata?.toolkit === 'string' ? input.metadata.toolkit : undefined,
+      }) : undefined;
+    let result: { channel: Channel; staged?: ChannelLifecycle };
+    try {
+      result = await prisma.$transaction(async (tx) => {
+        const existing = await lockLifecycleChannel(tx, workspaceId, channelId);
+        const provider = input.provider ?? existing.provider;
+        const config = existing.encryptedConfig ? decryptJson<Record<string, unknown>>(existing.encryptedConfig) : {};
+        const meta = lifecycleJson(existing.metadata);
+        const nextMeta = { ...meta, ...safeUserMetadata(input.metadata) };
+        const before = channelIdentity(existing, { ...config, widgetPublicKey: config.widgetPublicKey ?? existing.widgetPublicKey });
+        let nextConfig = { ...config, ...(input.config ?? {}) };
+        let externalAccountId = input.externalAccountId === undefined ? existing.externalAccountId : input.externalAccountId;
+        if (provider !== existing.provider) {
+          assertChannelIdentityUpdate(before, { ...before, provider }, true);
+        }
+        if (provider === 'COMPOSIO') {
+          for (const key of ['toolkit', 'composioConnectionId', 'composioEntityId', 'authConfigId']) {
+            if (key in meta) nextMeta[key] = meta[key];
+            else delete nextMeta[key];
+          }
+          if (typeof input.metadata?.toolkit === 'string' && typeof meta.toolkit === 'string' &&
+              input.metadata.toolkit.trim().toLowerCase() !== meta.toolkit) {
+            throw new ConflictError('Changing a connected toolkit requires a separate channel');
+          }
+          if (suppliedAccount && suppliedAccount !== before.adapterAccountId) {
+            const nextId = prevalidated?.connectedAccountId ?? suppliedAccount;
+            assertChannelIdentityUpdate(before, {
+              ...before, externalAccountId: nextId, adapterAccountId: nextId,
+            }, await tx.conversation.count({ where: { channelId, workspaceId } }) > 0);
+            if (!prevalidated || prevalidated.connectedAccountId !== suppliedAccount) {
+              throw new BadRequestError('A verified Composio account is required before binding');
+            }
+            externalAccountId = prevalidated.connectedAccountId;
+            Object.assign(nextMeta, { toolkit: prevalidated.toolkit, composioEntityId: workspaceId,
+              composioConnectionId: externalAccountId, authConfigId: prevalidated.authConfigId });
+          }
+          nextConfig = { ...nextConfig, composioUserId: workspaceId,
+            connectedAccountId: externalAccountId ?? before.adapterAccountId,
+            toolkit: typeof nextMeta.toolkit === 'string' ? nextMeta.toolkit : config.toolkit,
+          };
+          if (input.isActive === true && !externalAccountId) {
+            throw new BadRequestError('A verified Composio account is required before activating');
+          }
+        }
         const after = channelIdentity({ provider, type: existing.type, externalAccountId }, {
           ...nextConfig, widgetPublicKey: nextConfig.widgetPublicKey ?? existing.widgetPublicKey,
         });
         if (!sameChannelIdentity(before, after)) {
-          const hasHistory = await tx.conversation.count({ where: { channelId } }) > 0;
-          assertChannelIdentityUpdate(before, after, hasHistory);
+          assertChannelIdentityUpdate(before, after, await tx.conversation.count({ where: { channelId, workspaceId } }) > 0);
         }
-      };
-      try {
-        if (provider === 'COMPOSIO') {
-          if (existing.type === 'WEB_WIDGET') {
-            throw new BadRequestError('WEB_WIDGET channels cannot use the Composio provider');
-          }
-          const adapter = adapterRegistry.getComposioAdapter();
-          const requestedId = [input.externalAccountId, input.config?.connectedAccountId, input.metadata?.composioConnectionId]
-            .filter((v): v is string => typeof v === 'string' && Boolean(v.trim()))
-            .map((v) => v.trim());
-          if (new Set(requestedId).size > 1) {
-            throw new BadRequestError('Conflicting Composio account identifiers');
-          }
-          const connectionId = requestedId[0] ?? before.adapterAccountId;
-          const changedAccount = requestedId.some((id) => id !== before.adapterAccountId);
-          const activating = input.isActive === true;
-          const deactivating = input.isActive === false;
-          if (input.externalAccountId === null && existing.externalAccountId) {
-            await checkIdentity();
-          }
-          if (changedAccount || activating || (existing.isActive && !deactivating) ||
-              input.provider !== undefined || input.metadata?.toolkit !== undefined) {
-            if (!connectionId) throw new BadRequestError('A verified Composio connectedAccountId is required');
-            const validated = await adapter.validateWorkspaceConnection({
-              workspaceId, connectionId, expectedChannelType: existing.type,
-              toolkit: typeof nextMeta.toolkit === 'string' ? nextMeta.toolkit : undefined,
-            });
-            externalAccountId = validated.connectedAccountId;
-            nextConfig = { ...nextConfig, composioUserId: workspaceId, connectedAccountId: externalAccountId, toolkit: validated.toolkit };
-            Object.assign(nextMeta, {
-              toolkit: validated.toolkit, composioEntityId: workspaceId,
-              composioConnectionId: externalAccountId, authConfigId: validated.authConfigId,
-            });
-            await checkIdentity();
-            if (changedAccount) {
-              const registered = await tx.channel.findUnique({ where: { provider_externalAccountId: { provider: 'COMPOSIO', externalAccountId } } });
-              if (registered && registered.id !== existing.id) throw new ConflictError('This external account is already registered to another channel');
-            }
-            if (!deactivating && (activating || (changedAccount && existing.isActive))) {
-              Object.assign(nextMeta, await adapter.ensureInboundTrigger({
-                workspaceId, connectedAccountId: externalAccountId, toolkit: validated.toolkit,
-              }));
-            }
-          } else {
-            await checkIdentity();
-            if (input.config) {
-              nextConfig = { ...nextConfig, connectedAccountId: before.adapterAccountId, composioUserId: workspaceId };
-            }
-            for (const key of ['toolkit', 'composioConnectionId', 'composioEntityId', 'authConfigId']) {
-              if (key in currentMeta) nextMeta[key] = currentMeta[key];
-              else delete nextMeta[key];
-            }
-          }
-          if (deactivating && externalAccountId) {
-            const result = await adapter.disableInboundTriggers({ connectedAccountId: externalAccountId });
-            Object.assign(nextMeta, {
-              triggerStatus: result.status, triggerError: result.error, triggerFailedCount: result.failedCount,
-            });
-          }
-        } else {
-          await checkIdentity();
-        }
-        const updated = await tx.channel.update({
-          where: { id: channelId },
-          data: {
-            name: input.name, provider, externalAccountId, isActive: input.isActive,
-            encryptedConfig: input.config || provider === 'COMPOSIO' ? encryptJson(nextConfig) : existing.encryptedConfig,
-            metadata: nextMeta as Prisma.InputJsonValue,
-          },
-        });
-        return sanitizeChannel(updated);
-      } catch (err) {
-        if (err instanceof Prisma.PrismaClientKnownRequestError && err.code === 'P2002') {
-          throw new ConflictError('This external account is already registered to another channel');
-        }
-        throw err;
-      }
-    });
+
+        const lifecycleIntent = provider === 'COMPOSIO'
+          ? input.isActive === false ? (existing.disconnectedAt ? 'DISCONNECT' : 'DEACTIVATE')
+            : input.isActive === true || (prevalidated && existing.isActive) ? 'ACTIVATE' : undefined
+          : undefined;
+        const channel = await tx.channel.update({ where: { id: channelId }, data: {
+          name: input.name, externalAccountId, metadata: nextMeta as Prisma.InputJsonValue,
+          encryptedConfig: input.config || prevalidated ? encryptJson(nextConfig) : existing.encryptedConfig,
+          isActive: provider === 'NATIVE' ? input.isActive : undefined,
+        } });
+        if (!lifecycleIntent) return { channel };
+        const staged = await stageChannelLifecycle(tx, channel, lifecycleIntent, requestedAt);
+        return { channel, staged };
+      });
+    } catch (err) {
+      if (isUniqueConflict(err)) throw new ConflictError('This external account is already registered to another channel');
+      throw err;
+    }
+    return sanitizeChannel(result.staged
+      ? await this.reconcileCommitted(workspaceId, result.staged, prevalidated)
+      : result.channel);
   }
 
   public async remove(workspaceId: string, channelId: string) {
-    const failed = await this.withLifecycle(workspaceId, async (tx) => {
-      const existing = await this.lockChannel(tx, workspaceId, channelId);
-      if (existing.provider === 'COMPOSIO' && existing.externalAccountId) {
-        const result = await adapterRegistry.getComposioAdapter().disableInboundTriggers({
-          connectedAccountId: existing.externalAccountId,
-        });
-        if (result.status !== 'DISABLED') {
-          await tx.channel.update({
-            where: { id: channelId },
-            data: { isActive: false, metadata: {
-              ...jsonRecord(existing.metadata),
-              triggerStatus: result.status, triggerError: result.error, triggerFailedCount: result.failedCount,
-            } as Prisma.InputJsonValue },
-          });
-          return true;
-        }
-      }
+    const requestedAt = await readChannelIntentTime();
+    const staged = await prisma.$transaction(async (tx) => {
+      const existing = await lockLifecycleChannel(tx, workspaceId, channelId);
+      if (existing.provider === 'COMPOSIO') return stageChannelLifecycle(tx, existing, 'DISCONNECT', requestedAt);
       await tx.channel.delete({ where: { id: channelId } });
-      return false;
+      return null;
     });
-    if (failed) throw new ConflictError('Channel disabled locally; some external triggers could not be disabled. Retry disconnect.');
+    if (staged) await this.reconcileCommitted(workspaceId, staged);
   }
 
   public async initiateComposioConnect(
@@ -395,56 +338,51 @@ export class ChannelsService {
   }
 
   public async syncComposioConnection(workspaceId: string, input: SyncComposioInput) {
-    return this.withLifecycle(workspaceId, async (tx) => {
-      const adapter = adapterRegistry.getComposioAdapter();
-      const validated = await adapter.validateWorkspaceConnection({
-        workspaceId, connectionId: input.connectionId, toolkit: input.toolkit,
-        expectedChannelType: input.channelType ? mapToPrismaChannelType(input.channelType, input.toolkit) : undefined,
-      });
-      const { connectedAccountId, toolkit, authConfigId } = validated;
+    const requestedAt = await readChannelIntentTime();
+    const validated = await validateChannelAccount(workspaceId, {
+      connectionId: input.connectionId, toolkit: input.toolkit,
+      expectedChannelType: input.channelType ? mapToPrismaChannelType(input.channelType, input.toolkit) : undefined,
+    });
+    const { connectedAccountId, toolkit, authConfigId } = validated;
+    const stage = () => prisma.$transaction(async (tx) => {
       const match = await tx.channel.findUnique({
         where: { provider_externalAccountId: { provider: 'COMPOSIO', externalAccountId: connectedAccountId } },
       });
       if (match && match.workspaceId !== workspaceId) {
         throw new ConflictError('This external account is already registered to another channel');
       }
-      const existing = match ? await this.lockChannel(tx, workspaceId, match.id) : null;
+      const existing = match ? await lockLifecycleChannel(tx, workspaceId, match.id) : null;
       const type = input.channelType ? mapToPrismaChannelType(input.channelType, toolkit)
         : existing?.type ?? mapToPrismaChannelType(undefined, toolkit);
-      if (existing && existing.type !== type) {
-        const current = channelIdentity(existing, {});
-        assertChannelIdentityUpdate(current, { ...current, type }, true);
-      }
       const config = existing?.encryptedConfig ? decryptJson<Record<string, unknown>>(existing.encryptedConfig) : {};
       if (existing) {
         assertChannelIdentityUpdate(channelIdentity(existing, config),
-          channelIdentity(existing, { ...config, connectedAccountId }), true);
-        const legacyAccount = jsonRecord(existing.metadata).composioConnectionId;
-        if (typeof legacyAccount === 'string' && legacyAccount.trim() && legacyAccount.trim() !== connectedAccountId) {
+          channelIdentity({ ...existing, type }, { ...config, connectedAccountId }), true);
+        const legacy = lifecycleJson(existing.metadata).composioConnectionId;
+        if (typeof legacy === 'string' && legacy.trim() && legacy.trim() !== connectedAccountId) {
           throw new ConflictError('Stored channel account identifiers conflict; preserve this channel and reconnect separately');
         }
       }
-      const triggers = await adapter.ensureInboundTrigger({ workspaceId, connectedAccountId, toolkit });
-      const encryptedConfig = encryptJson({ ...config, composioUserId: workspaceId, connectedAccountId, toolkit });
-      const metadata = {
-        ...jsonRecord(existing?.metadata),
-        toolkit, composioEntityId: workspaceId, composioConnectionId: connectedAccountId,
-        authConfigId, ...triggers, triggerFailedCount: 0,
+      const values = {
+        name: input.displayName?.trim() || existing?.name || formatToolkitDisplayName(toolkit),
+        encryptedConfig: encryptJson({ ...config, composioUserId: workspaceId, connectedAccountId, toolkit }),
+        metadata: { ...lifecycleJson(existing?.metadata), toolkit, composioEntityId: workspaceId,
+          composioConnectionId: connectedAccountId, authConfigId } as Prisma.InputJsonValue,
       };
-      try {
-        const data = { name: input.displayName?.trim() || existing?.name || formatToolkitDisplayName(toolkit),
-          encryptedConfig, metadata: metadata as Prisma.InputJsonValue, isActive: true };
-        const saved = existing
-          ? await tx.channel.update({ where: { id: existing.id }, data })
-          : await tx.channel.create({ data: { ...data, workspaceId, type, provider: 'COMPOSIO', externalAccountId: connectedAccountId } });
-        return sanitizeChannel(saved);
-      } catch (err) {
-        if (err instanceof Prisma.PrismaClientKnownRequestError && err.code === 'P2002') {
-          throw new ConflictError('This Composio connected account is already registered to another channel');
-        }
-        throw err;
-      }
+      const channel = existing ? await tx.channel.update({ where: { id: existing.id }, data: values })
+        : await tx.channel.create({ data: { ...values, workspaceId, type, provider: 'COMPOSIO',
+          externalAccountId: connectedAccountId, isActive: false } });
+      return stageChannelLifecycle(tx, channel, 'ACTIVATE', requestedAt);
     });
+    let staged: ChannelLifecycle;
+    try {
+      staged = await stage();
+    } catch (err) {
+      if (!isUniqueConflict(err)) throw err;
+      // Another authorized sync may have created the very same account.
+      staged = await stage();
+    }
+    return sanitizeChannel(await this.reconcileCommitted(workspaceId, staged, validated));
   }
 
   public toAdapterContext(channel: Channel): AdapterContext {
