@@ -30,7 +30,7 @@ export async function reconcileNativeWhatsAppDeliveries(payload: unknown): Promi
       where: { ...scoped, workspaceId: channel.workspaceId, AND: [{ conversation: { is: {
         workspaceId: channel.workspaceId, channelId: channel.id,
       } } }] },
-      data: { deliveryStatus: 'DELIVERED', outboundFailureCode: null },
+      data: { deliveryStatus: 'DELIVERED', outboundFailureCode: null, outboundNextAttemptAt: null },
       omit: { outboundReceipt: true, outboundClaimId: true, outboundClaimExpiresAt: true,
         outboundSubmitStartedAt: true, outboundNextAttemptAt: true },
     });

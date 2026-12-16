@@ -76,7 +76,45 @@ async function findReceipt(row: OutboundRow, key: string): Promise<OutboundRecei
   }
 }
 
-async function finalizeReceipt(data: OutboundJobData, receipt: OutboundReceipt): Promise<void> {
+function whatsappAccount(row: OutboundRow): string | null {
+  const channel = row.conversation.channel;
+  if (channel.type !== 'WHATSAPP' || channel.provider !== 'NATIVE' || !channel.externalAccountId) return null;
+  try {
+    const { config } = channelsService.toAdapterContext(channel);
+    const configured = config.phoneNumberId;
+    return typeof configured !== 'string' || !configured || configured === channel.externalAccountId
+      ? channel.externalAccountId : null;
+  } catch {
+    return null;
+  }
+}
+
+async function hasWhatsAppDelivery(account: string, externalMessageId: string): Promise<boolean> {
+  return await withOutboundDeadline(() => redis.get(whatsappDeliveryKey(account, externalMessageId)),
+    RECEIPT_CACHE_TIMEOUT_MS).catch(() => null) === '1';
+}
+
+async function reconcileAcceptedWhatsApp(
+  data: OutboundJobData, account: string, receipt: OutboundReceipt, observedAt: Date,
+): Promise<void> {
+  const delivered = await hasWhatsAppDelivery(account, receipt.externalMessageId);
+  const changed = await prisma.message.updateMany({
+    where: { ...outboundScope(data), deliveryStatus: 'SENT', externalMessageId: receipt.externalMessageId,
+      outboundClaimId: receipt.claimId },
+    data: delivered ? {
+      deliveryStatus: 'DELIVERED', outboundReceipt: { ...receipt, status: 'DELIVERED' }, outboundNextAttemptAt: null,
+    } : { outboundNextAttemptAt: reconcileOutboundAt(new Date(), observedAt) },
+  });
+  if (delivered && changed.count) await notify(data);
+}
+
+async function finalizeReceipt(
+  data: OutboundJobData, receipt: OutboundReceipt, row: OutboundRow, observedAt: Date,
+): Promise<void> {
+  const account = receipt.status === 'SENT' ? whatsappAccount(row) : null;
+  if (account && await hasWhatsAppDelivery(account, receipt.externalMessageId)) {
+    receipt = { ...receipt, status: 'DELIVERED' };
+  }
   const changed = await prisma.message.updateMany({
     where: {
       ...outboundScope(data), externalMessageId: null, outboundClaimId: receipt.claimId,
@@ -85,11 +123,49 @@ async function finalizeReceipt(data: OutboundJobData, receipt: OutboundReceipt):
     },
     data: {
       deliveryStatus: receipt.status, externalMessageId: receipt.externalMessageId,
-      outboundReceipt: { ...receipt }, outboundFailureCode: null, outboundNextAttemptAt: null,
+      outboundReceipt: { ...receipt }, outboundFailureCode: null,
+      outboundNextAttemptAt: account && receipt.status === 'SENT' ? reconcileOutboundAt(new Date(), observedAt) : null,
       outboundClaimExpiresAt: null,
     },
   });
   if (changed.count) await notify(data);
+  // The callback can land between the first cache read and the acceptance
+  // write. Recheck now; if that recheck fails, the persisted due time survives.
+  if (account && receipt.status === 'SENT') {
+    await reconcileAcceptedWhatsApp(data, account, receipt, observedAt);
+  }
+}
+
+async function persistProviderAcceptance(
+  data: OutboundJobData, receipt: OutboundReceipt, row: OutboundRow, observedAt: Date,
+): Promise<void> {
+  try {
+    await finalizeReceipt(data, receipt, row, observedAt);
+  } catch (err) {
+    await withOutboundDeadline(() => redis.set('outbound:sent:' + row.id, JSON.stringify(receipt),
+      'EX', OUTBOUND_RECEIPT_TTL_SECONDS), RECEIPT_CACHE_TIMEOUT_MS).catch(() => undefined);
+    throw err;
+  }
+}
+
+const lateReceipts = new Set<Promise<void>>();
+function retainLateReceipt(
+  request: Promise<OutboundReceipt>, settle: (receipt: OutboundReceipt) => Promise<void>, messageId: string,
+): void {
+  const task = request.then(settle, () => undefined).catch(() => {
+    log.warn({ messageId }, 'Late provider receipt persistence unavailable');
+  }).finally(() => { clearTimeout(trackingExpiry); lateReceipts.delete(task); });
+  // Do not keep an indefinitely stuck adapter rooted in the shutdown tracker.
+  // The observer still handles any later positive result while the process lives.
+  const trackingExpiry = setTimeout(() => { lateReceipts.delete(task); }, 300_000);
+  trackingExpiry.unref();
+  lateReceipts.add(task);
+}
+
+export async function drainLateOutboundReceipts(): Promise<void> {
+  await withOutboundDeadline(() => Promise.allSettled([...lateReceipts]), 5_000).catch(() => {
+    log.warn('Stopped waiting for outstanding provider receipts');
+  });
 }
 
 async function changeUnsubmitted(
@@ -107,17 +183,34 @@ async function changeUnsubmitted(
   if (changed.count) await notify(data);
 }
 
-export async function processOutboundJob(job: Pick<Job<OutboundJobData>, 'data'>): Promise<void> {
+export async function processOutboundJob(
+  job: Pick<Job<OutboundJobData>, 'data'>, options: { providerDeadlineMs?: number } = {},
+): Promise<void> {
   const data = job.data;
   const row = await loadMessage(data);
-  if (!row || row.externalMessageId ||
+  if (!row) return;
+  const now = new Date();
+  if (row.deliveryStatus === 'SENT' && validProviderId(row.externalMessageId) &&
+      row.outboundNextAttemptAt && row.outboundNextAttemptAt <= now) {
+    const account = whatsappAccount(row);
+    if (account) await reconcileAcceptedWhatsApp(data, account, {
+      version: 1, messageId: row.id, workspaceId: row.workspaceId, conversationId: row.conversationId,
+      claimId: row.outboundClaimId, status: 'SENT', externalMessageId: row.externalMessageId,
+    }, row.outboundSubmitStartedAt ?? row.createdAt);
+    else await prisma.message.updateMany({
+      where: { ...outboundScope(data), deliveryStatus: 'SENT', externalMessageId: row.externalMessageId,
+        outboundClaimId: row.outboundClaimId, outboundNextAttemptAt: row.outboundNextAttemptAt },
+      data: { outboundNextAttemptAt: null },
+    });
+    return;
+  }
+  if (row.externalMessageId ||
       (row.deliveryStatus !== 'PENDING' && row.deliveryStatus !== 'DISPATCHING' && row.deliveryStatus !== 'UNCERTAIN')) return;
   const sentKey = 'outbound:sent:' + row.id;
-  const now = new Date();
   if (row.deliveryStatus === 'DISPATCHING' || row.deliveryStatus === 'UNCERTAIN') {
     const receipt = await findReceipt(row, sentKey);
     if (receipt) {
-      await finalizeReceipt(data, receipt);
+      await finalizeReceipt(data, receipt, row, row.outboundSubmitStartedAt ?? row.createdAt);
       return;
     }
     const observationStart = row.outboundSubmitStartedAt ?? row.createdAt;
@@ -149,7 +242,7 @@ export async function processOutboundJob(job: Pick<Job<OutboundJobData>, 'data'>
     if (row.outboundNextAttemptAt && row.outboundNextAttemptAt > now) return;
     if (row.outboundAttemptCount === 0 && row.outboundClaimId === null) {
       const receipt = await findReceipt(row, sentKey);
-      if (receipt) { await finalizeReceipt(data, receipt); return; }
+      if (receipt) { await finalizeReceipt(data, receipt, row, row.outboundSubmitStartedAt ?? row.createdAt); return; }
     }
   }
 
@@ -233,25 +326,33 @@ export async function processOutboundJob(job: Pick<Job<OutboundJobData>, 'data'>
     return;
   }
 
-  let receipt: OutboundReceipt;
-  try {
-    const metadata = current.metadata && typeof current.metadata === 'object' && !Array.isArray(current.metadata)
-      ? current.metadata : {};
-    const result = await withOutboundDeadline(() => config.adapter.sendMessage({
-      conversationId: data.conversationId, recipientExternalId: contact.externalId,
-      contentType: current.contentType, text: current.body,
-      mediaUrl: current.mediaUrl ?? undefined, mediaMimeType: current.mediaMimeType ?? undefined,
-      mediaFilename: typeof metadata.filename === 'string' ? metadata.filename : undefined,
-      metadata: { ...metadata, idempotencyKey: current.id },
-    }, config.context), PROVIDER_DEADLINE_MS);
+  const metadata = current.metadata && typeof current.metadata === 'object' && !Array.isArray(current.metadata)
+    ? current.metadata : {};
+  const request = Promise.resolve().then(() => config.adapter.sendMessage({
+    conversationId: data.conversationId, recipientExternalId: contact.externalId,
+    contentType: current.contentType, text: current.body,
+    mediaUrl: current.mediaUrl ?? undefined, mediaMimeType: current.mediaMimeType ?? undefined,
+    mediaFilename: typeof metadata.filename === 'string' ? metadata.filename : undefined,
+    metadata: { ...metadata, idempotencyKey: current.id },
+  }, config.context)).then((result): OutboundReceipt => {
     if ((result.accepted !== true && !result.delivered) || !validProviderId(result.externalMessageId)) {
       throw new OutboundProviderError('UNCERTAIN', 'PROVIDER_RECEIPT_NOT_CONFIRMED');
     }
-    receipt = {
+    return {
       version: 1, messageId: current.id, workspaceId: data.workspaceId, conversationId: data.conversationId,
       claimId, status: result.delivered ? 'DELIVERED' : 'SENT', externalMessageId: result.externalMessageId,
     };
+  });
+  const timeout = new OutboundProviderError('UNCERTAIN', 'PROVIDER_DEADLINE_EXCEEDED');
+  let receipt: OutboundReceipt;
+  try {
+    receipt = await withOutboundDeadline(() => request, options.providerDeadlineMs ?? PROVIDER_DEADLINE_MS, timeout);
   } catch (err) {
+    if (err === timeout) {
+      // The request continues beyond our deadline. Observe positive evidence
+      // from this very same claim without making another provider request.
+      retainLateReceipt(request, (late) => persistProviderAcceptance(data, late, current, submittedAt), current.id);
+    }
     const failure = err instanceof OutboundProviderError ? err : null;
     const code = failure && /^[A-Z0-9_]{1,80}$/.test(failure.reasonCode)
       ? failure.reasonCode : 'PROVIDER_OUTCOME_UNKNOWN';
@@ -274,36 +375,12 @@ export async function processOutboundJob(job: Pick<Job<OutboundJobData>, 'data'>
     return;
   }
 
-  try {
-    await finalizeReceipt(data, receipt);
-    // A signed native WhatsApp callback may have reached us before SQL recorded the WAMID.
-    const phoneNumberId = typeof config.context.config.phoneNumberId === 'string'
-      ? config.context.config.phoneNumberId : channel.externalAccountId;
-    if (receipt.status === 'SENT' && channel.type === 'WHATSAPP' && channel.provider === 'NATIVE' &&
-        phoneNumberId && phoneNumberId === channel.externalAccountId) {
-      const delivered = await withOutboundDeadline(() => redis.get(whatsappDeliveryKey(phoneNumberId, receipt.externalMessageId)),
-        RECEIPT_CACHE_TIMEOUT_MS).catch(() => null);
-      if (delivered === '1') {
-        const changed = await prisma.message.updateMany({
-          where: { ...outboundScope(data), deliveryStatus: 'SENT', externalMessageId: receipt.externalMessageId,
-            outboundClaimId: claimId },
-          data: { deliveryStatus: 'DELIVERED' },
-        });
-        if (changed.count) await notify(data);
-      }
-    }
-  } catch (err) {
-    // The provider already accepted. A bounded short-lived backup can bridge
-    // a database outage; absence of the backup never permits a resend.
-    await withOutboundDeadline(() => redis.set(sentKey, JSON.stringify(receipt), 'EX', OUTBOUND_RECEIPT_TTL_SECONDS),
-      RECEIPT_CACHE_TIMEOUT_MS).catch(() => undefined);
-    throw err;
-  }
+  await persistProviderAcceptance(data, receipt, current, submittedAt);
 }
 
 export function createOutboundWorker(): Worker<OutboundJobData> {
   const connection = createRedisConnection('worker-outbound');
-  const worker = new Worker<OutboundJobData>(QUEUE_NAMES.OUTBOUND, processOutboundJob, {
+  const worker = new Worker<OutboundJobData>(QUEUE_NAMES.OUTBOUND, (job) => processOutboundJob(job), {
     connection, prefix: BULLMQ_PREFIX, concurrency: 10,
   });
   worker.on('failed', (job) => {

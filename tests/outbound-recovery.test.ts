@@ -176,4 +176,21 @@ describe('outbound recovery on isolated PostgreSQL and Redis', () => {
     expect((await read()).deliveryStatus).toBe('DELIVERED');
     expect(send).not.toHaveBeenCalled();
   });
+  it('resolves recovered WhatsApp acceptance and delivery evidence in a single job', async () => {
+    const claimId = randomUUID();
+    const phoneId = '80' + Date.now() + Math.floor(Math.random() * 1000);
+    const { job, read, send, providerId, receiptKey } = await fixture({
+      deliveryStatus: 'DISPATCHING', outboundAttemptCount: 1, outboundClaimId: claimId,
+      outboundClaimExpiresAt: expired(), outboundSubmitStartedAt: expired(),
+    }, true, phoneId);
+    const deliveryKey = whatsappDeliveryKey(phoneId, providerId);
+    receiptKeys.push(deliveryKey);
+    await redis.set(receiptKey, JSON.stringify({ version: 1, ...job.data, claimId, status: 'SENT',
+      externalMessageId: providerId }), 'EX', 60);
+    await redis.set(deliveryKey, '1', 'EX', 60);
+    await processOutboundJob(job);
+    expect(send).not.toHaveBeenCalled();
+    expect(await read()).toMatchObject({ deliveryStatus: 'DELIVERED', outboundNextAttemptAt: null });
+  });
+
 });

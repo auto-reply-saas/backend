@@ -5,7 +5,7 @@ import { createAiReplyWorker } from './workers/ai-reply.worker';
 import { createInboundWorker } from './workers/inbound.worker';
 import { createKbIngestWorker } from './workers/kb-ingest.worker';
 import { createLeadExtractWorker } from './workers/lead-extract.worker';
-import { createOutboundWorker } from './workers/outbound.worker';
+import { createOutboundWorker, drainLateOutboundReceipts } from './workers/outbound.worker';
 import { startOutboundRecovery } from './workers/outbound.recovery';
 import { closeQueues } from './workers/queues';
 
@@ -38,6 +38,7 @@ async function bootstrapWorkers(): Promise<void> {
     logger.info({ signal }, 'Shutting down BullMQ workers gracefully');
     await stopOutboundRecovery();
     await Promise.allSettled(workers.map((w) => w.close()));
+    await drainLateOutboundReceipts();
     await closeQueues();
     await disconnectRedis();
     await disconnectDatabase();

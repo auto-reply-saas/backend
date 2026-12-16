@@ -3,12 +3,15 @@ import { outboundQueue, type OutboundJobData } from './queues';
 
 const log = createLogger({ module: 'outbound-publication' });
 const PUBLISH_TIMEOUT_MS = 2_500;
-export async function withOutboundDeadline<T>(operation: () => Promise<T>, timeoutMs = PUBLISH_TIMEOUT_MS): Promise<T> {
+export async function withOutboundDeadline<T>(
+  operation: () => Promise<T>, timeoutMs = PUBLISH_TIMEOUT_MS,
+  timeoutError = new Error('Outbound operation timed out'),
+): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
     return await Promise.race([
       Promise.resolve().then(operation),
-      new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error('Outbound operation timed out')), timeoutMs); }),
+      new Promise<never>((_, reject) => { timer = setTimeout(() => reject(timeoutError), timeoutMs); }),
     ]);
   } finally {
     clearTimeout(timer);

@@ -35,7 +35,11 @@ temporary fallback, not the dispatch lock. Redis receipts are checked before
 the worker decides whether a stale attempt can be recovered. Absent, corrupt,
 stale or mismatched receipts do not authorize a resend. Evidence-only scans
 stop after their reconciliation window; later authoritative callbacks may
-still update a known provider ID.
+still update a known provider ID. A positive response arriving after the
+worker deadline is persisted for the same attempt while the process is alive.
+If acceptance is recovered from Redis, the worker also checks cached WhatsApp
+delivery evidence; accepted WhatsApp records with a due time are scanned for
+evidence only. Neither path sends a second message.
 
 - Native WhatsApp and Instagram use explicit provider acceptance or known
   rejections. A definitive rate-limit rejection can retry; confirmed auth or

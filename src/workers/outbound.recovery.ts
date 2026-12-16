@@ -17,6 +17,7 @@ const lanes: readonly Lane[] = [
   { status: 'DISPATCHING', field: 'outboundClaimExpiresAt', timed: false },
   { status: 'DISPATCHING', field: 'outboundClaimExpiresAt', timed: true },
   { status: 'UNCERTAIN', field: 'outboundNextAttemptAt', timed: true },
+  { status: 'SENT', field: 'outboundNextAttemptAt', timed: true },
 ];
 
 function queryAfter(lane: Lane, cursor?: Cursor): Prisma.MessageWhereInput {
@@ -40,7 +41,8 @@ export function createOutboundRecoverySweep() {
         ? [{ [lane.field]: 'asc' }, { id: 'asc' }] : [{ id: 'asc' }];
       const rows = await prisma.message.findMany({
         where: {
-          deliveryStatus: lane.status, senderType: { in: ['AGENT', 'AI'] }, externalMessageId: null,
+          deliveryStatus: lane.status, senderType: { in: ['AGENT', 'AI'] },
+          externalMessageId: lane.status === 'SENT' ? { not: null } : null,
           [lane.field]: lane.timed ? { lte: now } : null,
           ...queryAfter(lane, positions.get(lane)),
         },

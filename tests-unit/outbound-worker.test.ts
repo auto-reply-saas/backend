@@ -10,7 +10,7 @@ vi.mock('../src/modules/channels/channels.service', () => ({ channelsService: { 
 vi.mock('../src/utils/logger', () => ({ createLogger: () => ({ warn() {}, error() {} }) }));
 vi.mock('../src/realtime/dashboard.gateway', () => ({ emitToConversation: mocks.emit }));
 vi.mock('../src/workers/queues', () => ({ BULLMQ_PREFIX: 'test', QUEUE_NAMES: { OUTBOUND: 'outbound' } }));
-import { processOutboundJob } from '../src/workers/outbound.worker';
+import { drainLateOutboundReceipts, processOutboundJob } from '../src/workers/outbound.worker';
 import { OutboundProviderError } from '../src/adapters/types';
 
 const job = { data: { messageId:'m', workspaceId:'w', conversationId:'c' } };
@@ -145,4 +145,52 @@ describe('outbound worker dispatch and recovery',()=>{
     await processOutboundJob(job);
     expect(row.deliveryStatus).toBe('UNCERTAIN');expect(mocks.send).toHaveBeenCalledTimes(1);
   });
+  it('keeps and records an accepted result that arrives after the actual worker deadline', async () => {
+    let finish: (r: typeof accepted) => void = () => {};
+    mocks.send.mockImplementationOnce(() => new Promise<typeof accepted>((resolve) => { finish = resolve; }));
+    await processOutboundJob(job, { providerDeadlineMs: 5 });
+    expect(row).toMatchObject({ deliveryStatus: 'UNCERTAIN', outboundFailureCode: 'PROVIDER_DEADLINE_EXCEEDED' });
+    finish(accepted);
+    await drainLateOutboundReceipts();
+    expect(row).toMatchObject({ deliveryStatus: 'SENT', externalMessageId: accepted.externalMessageId });
+    expect(mocks.send).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not reopen a timed-out message even if the late result is a transient rejection', async () => {
+    let reject: (error: Error) => void = () => {};
+    mocks.send.mockImplementationOnce(() => new Promise<typeof accepted>((_, fail) => { reject = fail; }));
+    await processOutboundJob(job, { providerDeadlineMs: 5 });
+    reject(new OutboundProviderError('TRANSIENT', 'LATE_REJECTION'));
+    await drainLateOutboundReceipts();
+    await processOutboundJob(job);
+    expect(row.deliveryStatus).toBe('UNCERTAIN');
+    expect(mocks.send).toHaveBeenCalledTimes(1);
+  });
+
+  it('recovers saved acceptance and cached WhatsApp delivery together without sending', async () => {
+    row.conversation.channel.type = 'WHATSAPP';
+    row.conversation.channel.externalAccountId = '12345';
+    Object.assign(row, { deliveryStatus: 'DISPATCHING', outboundClaimId: 'attempt-id',
+      outboundClaimExpiresAt: expired(), outboundSubmitStartedAt: expired() });
+    redisReceipt = JSON.stringify({ ...job.data, version: 1, claimId: 'attempt-id',
+      status: 'SENT', externalMessageId: accepted.externalMessageId });
+    mocks.get.mockImplementation(async (key: string) => key.startsWith('outbound:whatsapp-delivered:') ? '1' : redisReceipt);
+    await processOutboundJob(job);
+    expect(row).toMatchObject({ deliveryStatus: 'DELIVERED', externalMessageId: accepted.externalMessageId,
+      outboundNextAttemptAt: null, outboundReceipt: { status: 'DELIVERED' } });
+    expect(mocks.send).not.toHaveBeenCalled();
+  });
+
+  it('rechecks a due accepted WhatsApp record for late cached evidence without resending', async () => {
+    row.conversation.channel.type = 'WHATSAPP';
+    row.conversation.channel.externalAccountId = '12345';
+    await processOutboundJob(job);
+    expect(row).toMatchObject({ deliveryStatus: 'SENT', outboundNextAttemptAt: expect.any(Date) });
+    mocks.get.mockImplementation(async (key: string) => key.startsWith('outbound:whatsapp-delivered:') ? '1' : null);
+    row.outboundNextAttemptAt = expired();
+    await processOutboundJob(job);
+    expect(row).toMatchObject({ deliveryStatus: 'DELIVERED', outboundNextAttemptAt: null });
+    expect(mocks.send).toHaveBeenCalledTimes(1);
+  });
+
 });

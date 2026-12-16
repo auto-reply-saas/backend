@@ -36,7 +36,7 @@ describe('durable publication',()=>{
     const sweep=createOutboundRecoverySweep();
     m.status='reconnecting'; await sweep(); expect(m.findMany).not.toHaveBeenCalled();
     m.status='ready'; await sweep();
-    expect(m.findMany.mock.calls.map(([arg])=>arg.where.deliveryStatus)).toEqual(['PENDING','PENDING','DISPATCHING','DISPATCHING','UNCERTAIN']);
+    expect(m.findMany.mock.calls.map(([arg])=>arg.where.deliveryStatus)).toEqual(['PENDING','PENDING','DISPATCHING','DISPATCHING','UNCERTAIN','SENT']);
     expect(m.findMany.mock.calls[4]?.[0].where.outboundNextAttemptAt).toEqual({lte:expect.any(Date)});
   });
   it('advances past a busy page without waiting on individual jobs',async()=>{
@@ -44,7 +44,9 @@ describe('durable publication',()=>{
     m.getJob.mockResolvedValue({getState:async()=>'active'});
     m.findMany.mockResolvedValueOnce(Array.from({length:16},(_,i)=>row('m'+String(i).padStart(2,'0'))));
     await sweep();await sweep();
-    expect(m.findMany.mock.calls[5]?.[0].where.id).toEqual({gt:'m15'});
+    const pendingWithoutDelay = m.findMany.mock.calls.filter(([{ where }]) =>
+      where.deliveryStatus === 'PENDING' && where.outboundNextAttemptAt === null);
+    expect(pendingWithoutDelay[1]?.[0].where.id).toEqual({gt:'m15'});
     expect(m.add).not.toHaveBeenCalled();
   });
 });
