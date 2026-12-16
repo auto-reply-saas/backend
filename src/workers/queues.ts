@@ -13,7 +13,7 @@ export const QUEUE_NAMES = {
 export interface InboundJobData {
   workspaceId?: string;
   channelId?: string;
-  channelType: NormalizedChannelType;
+  channelType?: NormalizedChannelType;
   provider: NormalizedProviderType;
   externalAccountId?: string;
   rawPayload: unknown;

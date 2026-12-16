@@ -2,7 +2,7 @@ import type { FastifyInstance, FastifyRequest } from 'fastify';
 import { adapterRegistry } from '../../adapters/registry';
 import type { NormalizedChannelType, NormalizedProviderType } from '../../adapters/types';
 import { prisma } from '../../config/db';
-import { UnauthorizedError } from '../../utils/errors';
+import { BadRequestError, UnauthorizedError } from '../../utils/errors';
 import { createLogger } from '../../utils/logger';
 import { inboundQueue } from '../../workers/queues';
 import { channelsService } from '../channels/channels.service';
@@ -29,46 +29,58 @@ function extractMetaAccountId(payload: unknown): string | undefined {
   return obj.entry?.[0]?.changes?.[0]?.value?.metadata?.phone_number_id ?? obj.entry?.[0]?.id;
 }
 
-function extractComposioAccountId(payload: unknown): string | undefined {
-  if (!payload || typeof payload !== 'object') return undefined;
+function extractComposioAccountId(payload: unknown): {
+  accountId?: string;
+  conflictingIds?: string[];
+} {
+  if (!payload || typeof payload !== 'object') return {};
   const obj = payload as {
     data?: {
-      connectionId?: string;
-      connectedAccountId?: string;
-      connection_id?: string;
-      connected_account_id?: string;
+      connectionId?: unknown;
+      connectedAccountId?: unknown;
+      connection_id?: unknown;
+      connected_account_id?: unknown;
     };
     payload?: {
-      connectionId?: string;
-      connectedAccountId?: string;
-      connection_id?: string;
-      connected_account_id?: string;
+      connectionId?: unknown;
+      connectedAccountId?: unknown;
+      connection_id?: unknown;
+      connected_account_id?: unknown;
     };
     metadata?: {
-      connected_account_id?: string;
-      connection_id?: string;
-      connectedAccountId?: string;
-      connectionId?: string;
+      connected_account_id?: unknown;
+      connection_id?: unknown;
+      connectedAccountId?: unknown;
+      connectionId?: unknown;
     };
-    connection_id?: string;
-    connected_account_id?: string;
+    connection_id?: unknown;
+    connected_account_id?: unknown;
   };
-  return (
-    obj.data?.connectedAccountId ??
-    obj.data?.connectionId ??
-    obj.data?.connected_account_id ??
-    obj.data?.connection_id ??
-    obj.payload?.connectedAccountId ??
-    obj.payload?.connectionId ??
-    obj.payload?.connected_account_id ??
-    obj.payload?.connection_id ??
-    obj.metadata?.connected_account_id ??
-    obj.metadata?.connection_id ??
-    obj.metadata?.connectedAccountId ??
-    obj.metadata?.connectionId ??
-    obj.connected_account_id ??
-    obj.connection_id
-  );
+
+  const candidates = [
+    obj.data?.connectedAccountId,
+    obj.data?.connectionId,
+    obj.data?.connected_account_id,
+    obj.data?.connection_id,
+    obj.payload?.connectedAccountId,
+    obj.payload?.connectionId,
+    obj.payload?.connected_account_id,
+    obj.payload?.connection_id,
+    obj.metadata?.connected_account_id,
+    obj.metadata?.connection_id,
+    obj.metadata?.connectedAccountId,
+    obj.metadata?.connectionId,
+    obj.connected_account_id,
+    obj.connection_id,
+  ]
+    .filter((v): v is string => typeof v === 'string' && v.trim().length > 0)
+    .map((v) => v.trim());
+
+  const unique = Array.from(new Set(candidates));
+  if (unique.length > 1) {
+    return { conflictingIds: unique };
+  }
+  return { accountId: unique[0] };
 }
 
 export async function webhookRoutes(fastify: FastifyInstance): Promise<void> {
@@ -172,16 +184,21 @@ export async function webhookRoutes(fastify: FastifyInstance): Promise<void> {
   fastify.post<{
     Params: { channelType?: string };
   }>('/composio/:channelType?', async (request, reply) => {
-    const rawChannel = request.params.channelType?.toUpperCase();
-    const channelType: NormalizedChannelType =
+    const rawChannel = request.params.channelType?.trim().toUpperCase();
+    const explicitChannelType: NormalizedChannelType | undefined =
       rawChannel === 'WHATSAPP' ||
       rawChannel === 'INSTAGRAM' ||
       rawChannel === 'EMAIL' ||
-      rawChannel === 'WEB_WIDGET'
+      rawChannel === 'WEB_WIDGET' ||
+      rawChannel === 'CUSTOM'
         ? rawChannel
-        : 'CUSTOM';
+        : undefined;
 
-    const adapter = adapterRegistry.getAdapter(channelType, 'COMPOSIO');
+    if (rawChannel && !explicitChannelType) {
+      throw new BadRequestError(`Unsupported Composio webhook channel type: ${rawChannel}`);
+    }
+
+    const adapter = adapterRegistry.getAdapter(explicitChannelType ?? 'CUSTOM', 'COMPOSIO');
     const verify = await adapter.verifyWebhook({
       method: 'POST',
       headers: request.headers,
@@ -193,16 +210,41 @@ export async function webhookRoutes(fastify: FastifyInstance): Promise<void> {
       throw new UnauthorizedError(verify.reason ?? 'Invalid Composio webhook signature');
     }
 
+    const { accountId, conflictingIds } = extractComposioAccountId(request.body);
+    if (conflictingIds && conflictingIds.length > 1) {
+      log.warn(
+        {
+          channelType: explicitChannelType ?? 'AUTO',
+          conflictingAccountCount: conflictingIds.length,
+        },
+        'Rejected Composio webhook with conflicting connected account identifiers',
+      );
+      throw new BadRequestError(
+        'Conflicting connected account identifiers in Composio webhook payload',
+      );
+    }
+
+    if (!accountId) {
+      log.warn(
+        { channelType: explicitChannelType ?? 'AUTO' },
+        'Composio webhook missing connected account identifier; ignoring without routing',
+      );
+      return reply.code(200).send({ received: true, routed: false });
+    }
+
     await inboundQueue.add('composio-inbound', {
-      channelType,
+      ...(explicitChannelType ? { channelType: explicitChannelType } : {}),
       provider: 'COMPOSIO',
-      externalAccountId: extractComposioAccountId(request.body),
+      externalAccountId: accountId,
       rawPayload: request.body,
       receivedAt: new Date().toISOString(),
     });
 
-    log.debug({ channelType }, 'Composio webhook queued for processing');
-    return reply.code(200).send({ received: true });
+    log.debug(
+      { channelType: explicitChannelType ?? 'AUTO', externalAccountId: accountId },
+      'Composio webhook queued for account-based routing',
+    );
+    return reply.code(200).send({ received: true, routed: true });
   });
 
   // Live Chat Web Widget Inbound Message Endpoint (Instant-Ack)

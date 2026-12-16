@@ -1,0 +1,463 @@
+import crypto from 'node:crypto';
+import type { FastifyInstance } from 'fastify';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { prisma } from '../src/config/db';
+import { env } from '../src/config/env';
+import { processInboundJob } from '../src/workers/inbound.worker';
+import { inboundQueue } from '../src/workers/queues';
+import {
+  cleanupTestUsers,
+  cleanupTestWorkspaces,
+  createTestApp,
+  testMocks,
+} from './setup';
+
+describe('Composio Integration Security & Reliability Hardening', () => {
+  let app: FastifyInstance;
+  const createdWorkspaceIds: string[] = [];
+  const createdUserIds: string[] = [];
+  const suffix = crypto.randomBytes(4).toString('hex');
+
+  let tokenA = '';
+  let workspaceAId = '';
+  let tokenB = '';
+  let workspaceBId = '';
+
+  const prevComposioKey = env.COMPOSIO_API_KEY;
+  const prevWebhookSecret = env.COMPOSIO_WEBHOOK_SECRET;
+
+  beforeAll(async () => {
+    (env as { COMPOSIO_API_KEY: string }).COMPOSIO_API_KEY = 'ak_test_hardening_key';
+    (env as { COMPOSIO_WEBHOOK_SECRET: string }).COMPOSIO_WEBHOOK_SECRET =
+      'whsec_hardening_secret';
+
+    app = await createTestApp();
+
+    const regA = await app.inject({
+      method: 'POST',
+      url: '/api/v1/auth/register',
+      payload: {
+        name: 'Owner A',
+        email: `hardening-a-${suffix}@example.com`,
+        password: 'StrongPassword123!',
+        workspaceName: `Hardening WS A ${suffix}`,
+      },
+    });
+    const bodyA = regA.json<{
+      token: string;
+      user: { id: string };
+      workspace: { id: string };
+    }>();
+    tokenA = bodyA.token;
+    workspaceAId = bodyA.workspace.id;
+    createdUserIds.push(bodyA.user.id);
+    createdWorkspaceIds.push(workspaceAId);
+
+    const regB = await app.inject({
+      method: 'POST',
+      url: '/api/v1/auth/register',
+      payload: {
+        name: 'Owner B',
+        email: `hardening-b-${suffix}@example.com`,
+        password: 'StrongPassword123!',
+        workspaceName: `Hardening WS B ${suffix}`,
+      },
+    });
+    const bodyB = regB.json<{
+      token: string;
+      user: { id: string };
+      workspace: { id: string };
+    }>();
+    tokenB = bodyB.token;
+    workspaceBId = bodyB.workspace.id;
+    createdUserIds.push(bodyB.user.id);
+    createdWorkspaceIds.push(workspaceBId);
+  });
+
+  afterAll(async () => {
+    (env as { COMPOSIO_API_KEY: string }).COMPOSIO_API_KEY = prevComposioKey;
+    (env as { COMPOSIO_WEBHOOK_SECRET: string }).COMPOSIO_WEBHOOK_SECRET = prevWebhookSecret;
+    await inboundQueue.drain(true);
+    await cleanupTestWorkspaces(createdWorkspaceIds);
+    await cleanupTestUsers(createdUserIds);
+    await app.close();
+  });
+
+  it('rejects cross-workspace, inactive, unverifiable, invalid-ID, and toolkit-mismatched Composio connections', async () => {
+    // 1. Cross-workspace account on POST /channels -> 403
+    testMocks.composioConnectedAccountsGet.mockResolvedValueOnce({
+      id: `conn_owned_by_b_${suffix}`,
+      status: 'ACTIVE',
+      userId: workspaceBId,
+      toolkit: { slug: 'whatsapp' },
+    });
+    const crossCreate = await app.inject({
+      method: 'POST',
+      url: `/api/v1/workspaces/${workspaceAId}/channels`,
+      headers: { authorization: `Bearer ${tokenA}` },
+      payload: {
+        type: 'WHATSAPP',
+        provider: 'COMPOSIO',
+        name: 'Stolen WhatsApp',
+        externalAccountId: `conn_owned_by_b_${suffix}`,
+      },
+    });
+    expect(crossCreate.statusCode).toBe(403);
+
+    // 2. Unverifiable ownership (missing userId/entityId) -> 403
+    testMocks.composioConnectedAccountsGet.mockResolvedValueOnce({
+      id: `conn_no_owner_${suffix}`,
+      status: 'ACTIVE',
+      toolkit: { slug: 'whatsapp' },
+    });
+    const noOwnerRes = await app.inject({
+      method: 'POST',
+      url: `/api/v1/workspaces/${workspaceAId}/channels/composio/sync`,
+      headers: { authorization: `Bearer ${tokenA}` },
+      payload: {
+        connectionId: `conn_no_owner_${suffix}`,
+        toolkit: 'whatsapp',
+        channelType: 'WHATSAPP',
+      },
+    });
+    expect(noOwnerRes.statusCode).toBe(403);
+
+    // 3. Inactive account -> 400
+    testMocks.composioConnectedAccountsGet.mockResolvedValueOnce({
+      id: `conn_inactive_${suffix}`,
+      status: 'INACTIVE',
+      userId: workspaceAId,
+      toolkit: { slug: 'whatsapp' },
+    });
+    const inactiveRes = await app.inject({
+      method: 'POST',
+      url: `/api/v1/workspaces/${workspaceAId}/channels`,
+      headers: { authorization: `Bearer ${tokenA}` },
+      payload: {
+        type: 'WHATSAPP',
+        provider: 'COMPOSIO',
+        name: 'Inactive WA',
+        externalAccountId: `conn_inactive_${suffix}`,
+      },
+    });
+    expect(inactiveRes.statusCode).toBe(400);
+
+    // 4. Explicit invalid connectionId (never falls back to list()) -> 400
+    testMocks.composioConnectedAccountsGet.mockResolvedValueOnce(null);
+    testMocks.composioConnectedAccountsList.mockResolvedValueOnce({
+      items: [
+        {
+          id: `conn_other_active_${suffix}`,
+          status: 'ACTIVE',
+          userId: workspaceAId,
+          toolkit: { slug: 'whatsapp' },
+        },
+      ],
+    });
+    const invalidIdSync = await app.inject({
+      method: 'POST',
+      url: `/api/v1/workspaces/${workspaceAId}/channels/composio/sync`,
+      headers: { authorization: `Bearer ${tokenA}` },
+      payload: {
+        connectionId: `conn_does_not_exist_${suffix}`,
+        toolkit: 'whatsapp',
+        channelType: 'WHATSAPP',
+      },
+    });
+    expect(invalidIdSync.statusCode).toBe(400);
+
+    // 5. Toolkit and channel-type mismatch (gmail under WHATSAPP) -> 400
+    testMocks.composioConnectedAccountsGet.mockResolvedValueOnce({
+      id: `conn_mismatch_${suffix}`,
+      status: 'ACTIVE',
+      userId: workspaceAId,
+      toolkit: { slug: 'gmail' },
+    });
+    const mismatchRes = await app.inject({
+      method: 'POST',
+      url: `/api/v1/workspaces/${workspaceAId}/channels`,
+      headers: { authorization: `Bearer ${tokenA}` },
+      payload: {
+        type: 'WHATSAPP',
+        provider: 'COMPOSIO',
+        name: 'Mismatched WA',
+        externalAccountId: `conn_mismatch_${suffix}`,
+      },
+    });
+    expect(mismatchRes.statusCode).toBe(400);
+  });
+
+  it('enforces ownership on PATCH /channels/:id and handles concurrent duplicate registrations safely', async () => {
+    const validConnId = `conn_wa_valid_${suffix}`;
+    testMocks.composioConnectedAccountsGet.mockResolvedValue({
+      id: validConnId,
+      status: 'ACTIVE',
+      userId: workspaceAId,
+      toolkit: { slug: 'whatsapp' },
+      authConfig: { id: 'ac_wa' },
+    });
+
+    // Concurrent duplicate registration: one succeeds (201), one gets 409 Conflict
+    const [r1, r2] = await Promise.all([
+      app.inject({
+        method: 'POST',
+        url: `/api/v1/workspaces/${workspaceAId}/channels`,
+        headers: { authorization: `Bearer ${tokenA}` },
+        payload: {
+          type: 'WHATSAPP',
+          provider: 'COMPOSIO',
+          name: 'Concurrent WA 1',
+          externalAccountId: validConnId,
+        },
+      }),
+      app.inject({
+        method: 'POST',
+        url: `/api/v1/workspaces/${workspaceAId}/channels`,
+        headers: { authorization: `Bearer ${tokenA}` },
+        payload: {
+          type: 'WHATSAPP',
+          provider: 'COMPOSIO',
+          name: 'Concurrent WA 2',
+          externalAccountId: validConnId,
+        },
+      }),
+    ]);
+
+    const statuses = [r1.statusCode, r2.statusCode].sort((a, b) => a - b);
+    expect(statuses).toEqual([201, 409]);
+
+    const createdId =
+      (r1.statusCode === 201 ? r1 : r2).json<{ channel: { id: string } }>().channel.id;
+
+    // Workspace B also cannot register the same externalAccountId even via DB
+    testMocks.composioConnectedAccountsGet.mockResolvedValueOnce({
+      id: validConnId,
+      status: 'ACTIVE',
+      userId: workspaceBId,
+      toolkit: { slug: 'whatsapp' },
+    });
+    const dupAcrossWs = await app.inject({
+      method: 'POST',
+      url: `/api/v1/workspaces/${workspaceBId}/channels`,
+      headers: { authorization: `Bearer ${tokenB}` },
+      payload: {
+        type: 'WHATSAPP',
+        provider: 'COMPOSIO',
+        name: 'Duplicate Across WS',
+        externalAccountId: validConnId,
+      },
+    });
+    expect(dupAcrossWs.statusCode).toBe(409);
+
+    // PATCH /channels/:id cannot bypass ownership validation
+    testMocks.composioConnectedAccountsGet.mockResolvedValueOnce({
+      id: `conn_b_hijack_${suffix}`,
+      status: 'ACTIVE',
+      userId: workspaceBId,
+      toolkit: { slug: 'whatsapp' },
+    });
+    const patchBypass = await app.inject({
+      method: 'PATCH',
+      url: `/api/v1/workspaces/${workspaceAId}/channels/${createdId}`,
+      headers: { authorization: `Bearer ${tokenA}` },
+      payload: {
+        externalAccountId: `conn_b_hijack_${suffix}`,
+      },
+    });
+    expect(patchBypass.statusCode).toBe(403);
+  });
+
+  it('syncs Composio triggers idempotently and records trigger failures visibly in metadata', async () => {
+    const igConnId = `conn_ig_sync_${suffix}`;
+    testMocks.composioConnectedAccountsGet.mockResolvedValue({
+      id: igConnId,
+      status: 'ACTIVE',
+      userId: workspaceAId,
+      toolkit: { slug: 'instagram' },
+      authConfig: { id: 'ac_ig' },
+    });
+
+    // First sync: no active trigger yet -> creates one
+    testMocks.composioTriggersListActive.mockResolvedValueOnce({ items: [] });
+    testMocks.composioTriggersCreate.mockResolvedValueOnce({ triggerId: 'trg_ig_1' });
+
+    const sync1 = await app.inject({
+      method: 'POST',
+      url: `/api/v1/workspaces/${workspaceAId}/channels/composio/sync`,
+      headers: { authorization: `Bearer ${tokenA}` },
+      payload: {
+        connectionId: igConnId,
+        toolkit: 'instagram',
+        channelType: 'INSTAGRAM',
+      },
+    });
+    expect(sync1.statusCode).toBe(200);
+    expect(testMocks.composioTriggersCreate).toHaveBeenCalledTimes(1);
+    const meta1 = sync1.json<{ channel: { metadata: Record<string, unknown> } }>().channel
+      .metadata;
+    expect(meta1.triggerStatus).toBe('ACTIVE');
+    expect(meta1.triggerId).toBe('trg_ig_1');
+
+    // Second sync: active trigger already exists -> does NOT call create again
+    testMocks.composioTriggersCreate.mockClear();
+    testMocks.composioTriggersListActive.mockResolvedValueOnce({
+      items: [
+        {
+          id: 'trg_ig_1',
+          connectedAccountId: igConnId,
+          disabledAt: null,
+          triggerName: 'INSTAGRAM_NEW_MESSAGE',
+        },
+      ],
+    });
+
+    const sync2 = await app.inject({
+      method: 'POST',
+      url: `/api/v1/workspaces/${workspaceAId}/channels/composio/sync`,
+      headers: { authorization: `Bearer ${tokenA}` },
+      payload: {
+        connectionId: igConnId,
+        toolkit: 'instagram',
+        channelType: 'INSTAGRAM',
+      },
+    });
+    expect(sync2.statusCode).toBe(200);
+    expect(testMocks.composioTriggersCreate).not.toHaveBeenCalled();
+
+    // Third sync: trigger creation fails -> recorded as FAILED with triggerError
+    testMocks.composioTriggersListActive.mockResolvedValueOnce({ items: [] });
+    testMocks.composioTriggersCreate.mockRejectedValueOnce(
+      new Error('Trigger quota exceeded'),
+    );
+
+    const sync3 = await app.inject({
+      method: 'POST',
+      url: `/api/v1/workspaces/${workspaceAId}/channels/composio/sync`,
+      headers: { authorization: `Bearer ${tokenA}` },
+      payload: {
+        connectionId: igConnId,
+        toolkit: 'instagram',
+        channelType: 'INSTAGRAM',
+      },
+    });
+    expect(sync3.statusCode).toBe(200);
+    const meta3 = sync3.json<{ channel: { metadata: Record<string, unknown> } }>().channel
+      .metadata;
+    expect(meta3.triggerStatus).toBe('FAILED');
+    expect(meta3.triggerError).toContain('Trigger quota exceeded');
+  });
+
+  it('routes generic POST /webhooks/composio end-to-end to WhatsApp, Instagram, Gmail, and metadata-only accounts, while rejecting conflicting IDs', async () => {
+    const gmailConnId = `conn_gmail_route_${suffix}`;
+    await prisma.channel.create({
+      data: {
+        workspaceId: workspaceAId,
+        type: 'EMAIL',
+        provider: 'COMPOSIO',
+        name: 'Gmail Route',
+        externalAccountId: gmailConnId,
+        isActive: true,
+        metadata: {
+          toolkit: 'gmail',
+          composioEntityId: workspaceAId,
+          composioConnectionId: gmailConnId,
+        },
+      },
+    });
+
+    const sendSignedGenericWebhook = async (payload: Record<string, unknown>) => {
+      const raw = JSON.stringify(payload);
+      const sig = crypto
+        .createHmac('sha256', 'whsec_hardening_secret')
+        .update(raw)
+        .digest('hex');
+      return app.inject({
+        method: 'POST',
+        url: '/webhooks/composio',
+        headers: {
+          'content-type': 'application/json',
+          'x-composio-signature': sig,
+        },
+        payload: raw,
+      });
+    };
+
+    // 1. Conflicting account IDs -> 400
+    const conflictRes = await sendSignedGenericWebhook({
+      type: 'WHATSAPP_NEW_MESSAGE',
+      data: { connectedAccountId: `conn_wa_valid_${suffix}`, text: 'Conflict' },
+      metadata: { connected_account_id: gmailConnId },
+    });
+    expect(conflictRes.statusCode).toBe(400);
+
+    // 2. Generic webhook for WhatsApp (metadata-only account ID) -> full inbound path
+    const waPayload = {
+      type: 'WHATSAPP_NEW_MESSAGE',
+      metadata: {
+        connected_account_id: `conn_wa_valid_${suffix}`,
+      },
+      data: {
+        id: `ext_wa_generic_${suffix}`,
+        from: `+1555100${suffix.slice(0, 4)}`,
+        senderName: 'Generic WA User',
+        text: 'Hello via generic Composio webhook!',
+      },
+    };
+    const waHookRes = await sendSignedGenericWebhook(waPayload);
+    expect(waHookRes.statusCode).toBe(200);
+
+    const queuedJobs = await inboundQueue.getJobs(['waiting', 'active', 'delayed', 'completed']);
+    const waJob = queuedJobs.find(
+      (j) => j.data.externalAccountId === `conn_wa_valid_${suffix}`,
+    );
+    expect(waJob).toBeDefined();
+    expect(waJob?.data.channelType).toBeUndefined();
+
+    await processInboundJob({ data: waJob!.data });
+
+    const waSaved = await prisma.message.findFirst({
+      where: {
+        workspaceId: workspaceAId,
+        externalMessageId: `ext_wa_generic_${suffix}`,
+      },
+      include: { conversation: { include: { channel: true, contact: true } } },
+    });
+    expect(waSaved).toBeTruthy();
+    expect(waSaved?.body).toBe('Hello via generic Composio webhook!');
+    expect(waSaved?.conversation.channel.type).toBe('WHATSAPP');
+
+    // 3. Generic webhook for Gmail -> full inbound path
+    const gmailPayload = {
+      type: 'GMAIL_NEW_GMAIL_MESSAGE',
+      data: {
+        connectedAccountId: gmailConnId,
+        id: `ext_gmail_generic_${suffix}`,
+        senderEmail: `patient-${suffix}@example.com`,
+        text: 'Appointment inquiry via Gmail',
+      },
+    };
+    const gmailHookRes = await sendSignedGenericWebhook(gmailPayload);
+    expect(gmailHookRes.statusCode).toBe(200);
+
+    const jobsAfterGmail = await inboundQueue.getJobs([
+      'waiting',
+      'active',
+      'delayed',
+      'completed',
+    ]);
+    const gmailJob = jobsAfterGmail.find((j) => j.data.externalAccountId === gmailConnId);
+    expect(gmailJob).toBeDefined();
+
+    await processInboundJob({ data: gmailJob!.data });
+
+    const gmailSaved = await prisma.message.findFirst({
+      where: {
+        workspaceId: workspaceAId,
+        externalMessageId: `ext_gmail_generic_${suffix}`,
+      },
+      include: { conversation: { include: { channel: true } } },
+    });
+    expect(gmailSaved).toBeTruthy();
+    expect(gmailSaved?.conversation.channel.type).toBe('EMAIL');
+  });
+});

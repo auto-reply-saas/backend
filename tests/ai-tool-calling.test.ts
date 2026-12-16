@@ -373,4 +373,41 @@ describe('Feature #2: Real AI Agent Tool Calling via Composio Bridge', () => {
       }),
     );
   });
+
+  it('rejects tool execution when connectionId belongs to a different toolkit in the same workspace', async () => {
+    const gmailChannel = await prisma.channel.create({
+      data: {
+        workspaceId: workspaceAId,
+        type: 'EMAIL',
+        provider: 'COMPOSIO',
+        name: 'Gmail A',
+        externalAccountId: `conn_gmail_a_${suffix}`,
+        isActive: true,
+        metadata: {
+          toolkit: 'gmail',
+          composioEntityId: workspaceAId,
+          composioConnectionId: `conn_gmail_a_${suffix}`,
+        },
+      },
+    });
+
+    const composioAdapter = adapterRegistry.getAdapter('CUSTOM', 'COMPOSIO') as {
+      executeWorkspaceTool: (params: {
+        workspaceId: string;
+        toolName: string;
+        args: Record<string, unknown>;
+        connectionId?: string;
+      }) => Promise<{ success: boolean; output: unknown; error?: string }>;
+    };
+
+    const res = await composioAdapter.executeWorkspaceTool({
+      workspaceId: workspaceAId,
+      toolName: 'GOOGLECALENDAR_CREATE_EVENT',
+      args: { summary: 'Mismatched toolkit test' },
+      connectionId: gmailChannel.externalAccountId!,
+    });
+
+    expect(res.success).toBe(false);
+    expect(res.error).toContain('does not match tool');
+  });
 });

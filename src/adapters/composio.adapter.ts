@@ -1,11 +1,11 @@
 import crypto from 'node:crypto';
 import type { Composio as ComposioClientType } from '@composio/core';
-import type { Channel } from '@prisma/client';
+import type { Channel, ChannelType } from '@prisma/client';
 import type { AiToolDefinition } from '../ai/providers/groq.provider';
 import { prisma } from '../config/db';
 import { env } from '../config/env';
 import { verifyHmacSha256 } from '../utils/crypto';
-import { BadRequestError, ExternalServiceError } from '../utils/errors';
+import { BadRequestError, ExternalServiceError, ForbiddenError } from '../utils/errors';
 import { createLogger } from '../utils/logger';
 import {
   type AdapterActionInput,
@@ -132,8 +132,176 @@ function inferToolkitPrefixFromToolName(toolName: string): string {
   return upper.slice(0, idx).toLowerCase();
 }
 
+function isToolkitCompatibleWithChannelType(
+  toolkit: string,
+  channelType: ChannelType | NormalizedChannelType,
+): boolean {
+  const slug = toolkit.trim().toLowerCase();
+  switch (channelType) {
+    case 'WEB_WIDGET':
+      return false;
+    case 'WHATSAPP':
+      return slug === 'whatsapp';
+    case 'INSTAGRAM':
+      return slug === 'instagram';
+    case 'EMAIL':
+      return slug === 'gmail' || slug === 'outlook' || slug.includes('mail');
+    case 'CUSTOM':
+      return slug.length > 0;
+    default:
+      return false;
+  }
+}
+
+function resolveSupportedInboundTriggerSlug(toolkit: string): string | null {
+  switch (toolkit.trim().toLowerCase()) {
+    case 'whatsapp':
+      return 'WHATSAPP_NEW_MESSAGE';
+    case 'instagram':
+      return 'INSTAGRAM_NEW_MESSAGE';
+    case 'gmail':
+      return 'GMAIL_NEW_GMAIL_MESSAGE';
+    default:
+      return null;
+  }
+}
+
+function extractComposioOwnerId(account: unknown): string | undefined {
+  if (!account || typeof account !== 'object') return undefined;
+  const record = account as { userId?: unknown; entityId?: unknown };
+  if (typeof record.userId === 'string' && record.userId.trim()) {
+    return record.userId.trim();
+  }
+  if (typeof record.entityId === 'string' && record.entityId.trim()) {
+    return record.entityId.trim();
+  }
+  return undefined;
+}
+
+export interface ValidatedComposioConnection {
+  connectedAccountId: string;
+  toolkit: string;
+  authConfigId: string | null;
+  status: string;
+  composioEntityId: string;
+}
+
 export class ComposioAdapter implements ChannelAdapter {
   public readonly name = 'composio-bridge';
+
+  public async validateWorkspaceConnection(params: {
+    workspaceId: string;
+    connectionId?: string;
+    toolkit?: string;
+    expectedChannelType?: ChannelType | NormalizedChannelType;
+  }): Promise<ValidatedComposioConnection> {
+    const composio = await getComposioClient();
+    const composioUserId = params.workspaceId;
+    const requestedToolkit = params.toolkit?.trim().toLowerCase();
+    const requestedConnectionId = params.connectionId?.trim();
+
+    if (params.expectedChannelType === 'WEB_WIDGET') {
+      throw new BadRequestError('WEB_WIDGET channels cannot use the Composio provider');
+    }
+
+    interface ComposioAccountRecord {
+      id: string;
+      status: string;
+      toolkit?: { slug?: string } | null;
+      authConfig?: { id?: string } | null;
+      userId?: string;
+      entityId?: string;
+    }
+
+    let matched: ComposioAccountRecord | null = null;
+
+    if (requestedConnectionId) {
+      const fetched = await composio.connectedAccounts
+        .get(requestedConnectionId)
+        .catch(() => null);
+
+      if (!fetched) {
+        throw new BadRequestError(
+          'Composio connection was not found or could not be verified',
+        );
+      }
+
+      const ownerId = extractComposioOwnerId(fetched);
+      if (!ownerId) {
+        throw new ForbiddenError(
+          'Composio connection ownership could not be verified',
+        );
+      }
+      if (ownerId !== composioUserId) {
+        throw new ForbiddenError(
+          'Unauthorized: Composio connection belongs to another workspace',
+        );
+      }
+
+      matched = fetched as unknown as ComposioAccountRecord;
+    } else {
+      const listRes = await composio.connectedAccounts.list({
+        userIds: [composioUserId],
+        ...(requestedToolkit ? { toolkitSlugs: [requestedToolkit] } : {}),
+        statuses: ['ACTIVE'],
+        orderBy: 'updated_at',
+        limit: 20,
+      });
+
+      const candidate = listRes.items[0] ?? null;
+      if (candidate) {
+        const ownerId = extractComposioOwnerId(candidate);
+        if (ownerId && ownerId !== composioUserId) {
+          throw new ForbiddenError(
+            'Unauthorized: Composio connection belongs to another workspace',
+          );
+        }
+        matched = candidate as unknown as ComposioAccountRecord;
+      }
+    }
+
+    if (!matched) {
+      throw new BadRequestError(
+        requestedToolkit
+          ? `No ACTIVE Composio connection found for "${requestedToolkit}". Please complete authorization and try again.`
+          : 'No ACTIVE Composio connection found for this workspace.',
+      );
+    }
+
+    if (matched.status !== 'ACTIVE') {
+      throw new BadRequestError(
+        `Composio connection is not ACTIVE (current status: ${matched.status})`,
+      );
+    }
+
+    const actualToolkit = matched.toolkit?.slug?.trim().toLowerCase();
+    if (!actualToolkit) {
+      throw new BadRequestError('Composio connection toolkit could not be verified');
+    }
+
+    if (requestedToolkit && actualToolkit !== requestedToolkit) {
+      throw new BadRequestError(
+        `Composio connection toolkit mismatch: expected "${requestedToolkit}", got "${actualToolkit}"`,
+      );
+    }
+
+    if (
+      params.expectedChannelType &&
+      !isToolkitCompatibleWithChannelType(actualToolkit, params.expectedChannelType)
+    ) {
+      throw new BadRequestError(
+        `Channel type "${params.expectedChannelType}" is incompatible with Composio toolkit "${actualToolkit}"`,
+      );
+    }
+
+    return {
+      connectedAccountId: matched.id,
+      toolkit: actualToolkit,
+      authConfigId: matched.authConfig?.id ?? null,
+      status: matched.status,
+      composioEntityId: composioUserId,
+    };
+  }
 
   public async getWorkspaceAgentTools(workspaceId: string): Promise<AiToolDefinition[]> {
     if (!env.COMPOSIO_API_KEY) {
@@ -221,30 +389,54 @@ export class ComposioAdapter implements ChannelAdapter {
       };
     }
 
-    const toolkitToConnection = new Map<string, string | undefined>();
-    const ownedConnectionIds = new Set<string>();
+    const toolkitToConnection = new Map<string, string>();
+    const connectionToToolkit = new Map<string, string>();
 
     for (const ch of channels) {
+      const meta =
+        ch.metadata && typeof ch.metadata === 'object'
+          ? (ch.metadata as Record<string, unknown>)
+          : {};
+      if (
+        typeof meta.composioEntityId === 'string' &&
+        meta.composioEntityId.trim() &&
+        meta.composioEntityId.trim() !== params.workspaceId
+      ) {
+        continue;
+      }
+
       const slug = resolveChannelToolkitSlug(ch);
       const connId = resolveChannelConnectionId(ch);
-      if (connId) {
-        ownedConnectionIds.add(connId);
-      }
-      if (slug) {
+      if (slug && connId) {
         toolkitToConnection.set(slug, connId);
+        connectionToToolkit.set(connId, slug);
       }
-    }
-
-    if (params.connectionId && !ownedConnectionIds.has(params.connectionId)) {
-      return {
-        success: false,
-        output: null,
-        error: 'Unauthorized: connectionId does not belong to this workspace',
-      };
     }
 
     const inferredToolkit = inferToolkitPrefixFromToolName(params.toolName);
-    if (!toolkitToConnection.has(inferredToolkit)) {
+
+    if (params.connectionId) {
+      const ownedToolkit = connectionToToolkit.get(params.connectionId);
+      if (!ownedToolkit) {
+        return {
+          success: false,
+          output: null,
+          error: 'Unauthorized: connectionId does not belong to this workspace',
+        };
+      }
+      if (ownedToolkit !== inferredToolkit) {
+        return {
+          success: false,
+          output: null,
+          error: `Unauthorized: connectionId toolkit "${ownedToolkit}" does not match tool "${params.toolName}"`,
+        };
+      }
+    }
+
+    const connectedAccountId =
+      params.connectionId ?? toolkitToConnection.get(inferredToolkit);
+
+    if (!connectedAccountId) {
       return {
         success: false,
         output: null,
@@ -252,11 +444,37 @@ export class ComposioAdapter implements ChannelAdapter {
       };
     }
 
-    const connectedAccountId =
-      params.connectionId ?? toolkitToConnection.get(inferredToolkit);
-
     try {
       const composio = await getComposioClient();
+      const liveAccount = await composio.connectedAccounts
+        .get(connectedAccountId)
+        .catch(() => null);
+      if (liveAccount) {
+        const ownerId = extractComposioOwnerId(liveAccount);
+        if (ownerId && ownerId !== params.workspaceId) {
+          return {
+            success: false,
+            output: null,
+            error: 'Unauthorized: Composio connection belongs to another workspace',
+          };
+        }
+        if (liveAccount.status !== 'ACTIVE') {
+          return {
+            success: false,
+            output: null,
+            error: `Composio connection is not ACTIVE (status: ${liveAccount.status})`,
+          };
+        }
+        const liveToolkit = liveAccount.toolkit?.slug?.trim().toLowerCase();
+        if (liveToolkit && liveToolkit !== inferredToolkit) {
+          return {
+            success: false,
+            output: null,
+            error: `Unauthorized: live connection toolkit "${liveToolkit}" does not match tool "${params.toolName}"`,
+          };
+        }
+      }
+
       const result = await composio.tools.execute(params.toolName, {
         userId: params.workspaceId,
         connectedAccountId,
@@ -435,15 +653,24 @@ export class ComposioAdapter implements ChannelAdapter {
   ): Promise<OutboundSendResult> {
     const composio = await getComposioClient();
     const actionSlug = resolveDefaultSendAction(context.channelType, context);
-    const composioUserId =
-      (typeof context.config.composioUserId === 'string' && context.config.composioUserId) ||
-      context.workspaceId;
+    if (
+      typeof context.config.composioUserId === 'string' &&
+      context.config.composioUserId.trim() &&
+      context.config.composioUserId.trim() !== context.workspaceId
+    ) {
+      throw new ForbiddenError('Composio user identity does not match workspace');
+    }
+    const composioUserId = context.workspaceId;
 
     const connectedAccountId =
       (typeof context.config.connectedAccountId === 'string' &&
         context.config.connectedAccountId) ||
       context.externalAccountId ||
       undefined;
+
+    if (!connectedAccountId) {
+      throw new BadRequestError('Composio channel is missing a connectedAccountId');
+    }
 
     const actionArguments: Record<string, unknown> =
       context.channelType === 'EMAIL'
@@ -566,82 +793,83 @@ export class ComposioAdapter implements ChannelAdapter {
         typeof action.params.connectionId === 'string' && action.params.connectionId.trim()
           ? action.params.connectionId.trim()
           : undefined;
+      const expectedChannelType =
+        typeof action.params.expectedChannelType === 'string'
+          ? (action.params.expectedChannelType as ChannelType)
+          : undefined;
 
-      const listRes = await composio.connectedAccounts.list({
-        userIds: [composioUserId],
-        ...(toolkit ? { toolkitSlugs: [toolkit] } : {}),
-        statuses: ['ACTIVE'],
-        orderBy: 'updated_at',
-        limit: 20,
+      const validated = await this.validateWorkspaceConnection({
+        workspaceId: context.workspaceId,
+        connectionId,
+        toolkit,
+        expectedChannelType,
       });
 
-      let matched =
-        (connectionId
-          ? listRes.items.find((item) => item.id === connectionId)
-          : undefined) ?? listRes.items[0];
+      const resolvedToolkit = validated.toolkit;
+      const defaultTriggerSlug = resolveSupportedInboundTriggerSlug(resolvedToolkit);
 
-      if (!matched && connectionId) {
-        const fetched = await composio.connectedAccounts.get(connectionId).catch(() => null);
-        if (fetched && fetched.status === 'ACTIVE') {
-          const fetchedRecord = fetched as unknown as {
-            userId?: string;
-            entityId?: string;
-          };
-          const ownerId = fetchedRecord.userId ?? fetchedRecord.entityId;
-          if (ownerId && ownerId !== composioUserId) {
-            throw new BadRequestError(
-              'Unauthorized: Composio connection belongs to a different workspace',
-            );
-          }
-          if (ownerId === composioUserId) {
-            matched = fetched;
-          }
-        }
-      }
-
-      if (!matched) {
-        throw new BadRequestError(
-          toolkit
-            ? `No ACTIVE Composio connection found for "${toolkit}". Please complete authorization and try again.`
-            : 'No ACTIVE Composio connection found for this workspace.',
-        );
-      }
-
-      const resolvedToolkit = matched.toolkit?.slug ?? toolkit ?? 'custom';
-      const defaultTriggerSlug =
-        resolvedToolkit === 'whatsapp'
-          ? 'WHATSAPP_NEW_MESSAGE'
-          : resolvedToolkit === 'instagram'
-            ? 'INSTAGRAM_NEW_MESSAGE'
-            : resolvedToolkit === 'gmail'
-              ? 'GMAIL_NEW_GMAIL_MESSAGE'
-              : undefined;
+      let triggerStatus: 'ACTIVE' | 'FAILED' | 'UNSUPPORTED' = defaultTriggerSlug
+        ? 'ACTIVE'
+        : 'UNSUPPORTED';
+      let triggerId: string | null = null;
+      let triggerError: string | null = null;
 
       if (defaultTriggerSlug) {
-        await composio.triggers
-          .create(composioUserId, defaultTriggerSlug, {
-            connectedAccountId: matched.id,
-          })
-          .catch((triggerErr: unknown) => {
-            log.debug(
-              {
-                toolkit: resolvedToolkit,
-                triggerSlug: defaultTriggerSlug,
-                err: triggerErr instanceof Error ? triggerErr.message : triggerErr,
-              },
-              'Optional Composio trigger setup skipped or already active',
-            );
+        try {
+          const activeList = await composio.triggers.listActive({
+            connectedAccountIds: [validated.connectedAccountId],
+            triggerNames: [defaultTriggerSlug],
           });
+          const existingTrigger = activeList.items?.[0];
+
+          if (existingTrigger) {
+            triggerId = existingTrigger.id;
+            if (existingTrigger.disabledAt) {
+              await composio.triggers.enable(existingTrigger.id);
+            }
+          } else {
+            const createdTrigger = await composio.triggers.create(
+              validated.composioEntityId,
+              defaultTriggerSlug,
+              {
+                connectedAccountId: validated.connectedAccountId,
+              },
+            );
+            triggerId =
+              createdTrigger && typeof createdTrigger.triggerId === 'string'
+                ? createdTrigger.triggerId
+                : null;
+          }
+          triggerStatus = 'ACTIVE';
+        } catch (err) {
+          triggerStatus = 'FAILED';
+          triggerError =
+            err instanceof Error ? err.message : 'Failed to register Composio inbound trigger';
+          log.warn(
+            {
+              workspaceId: context.workspaceId,
+              toolkit: resolvedToolkit,
+              triggerSlug: defaultTriggerSlug,
+              connectedAccountId: validated.connectedAccountId,
+              err: triggerError,
+            },
+            'Composio inbound trigger registration failed',
+          );
+        }
       }
 
       return {
         success: true,
         data: {
-          connectedAccountId: matched.id,
+          connectedAccountId: validated.connectedAccountId,
           toolkit: resolvedToolkit,
-          authConfigId: matched.authConfig?.id ?? null,
-          status: matched.status,
-          composioEntityId: composioUserId,
+          authConfigId: validated.authConfigId,
+          status: validated.status,
+          composioEntityId: validated.composioEntityId,
+          triggerStatus,
+          triggerSlug: defaultTriggerSlug,
+          triggerId,
+          triggerError,
         },
       };
     }

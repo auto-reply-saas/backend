@@ -32,20 +32,40 @@ async function resolveTargetChannel(data: InboundJobData): Promise<Channel | nul
   }
 
   if (data.externalAccountId) {
-    return prisma.channel.findFirst({
+    const matches = await prisma.channel.findMany({
       where: {
-        type: data.channelType,
         provider: data.provider,
-        ...(data.workspaceId ? { workspaceId: data.workspaceId } : {}),
         externalAccountId: data.externalAccountId,
         isActive: true,
+        ...(data.channelType ? { type: data.channelType } : {}),
+        ...(data.workspaceId ? { workspaceId: data.workspaceId } : {}),
       },
+      take: 2,
     });
+
+    if (matches.length === 0) {
+      return null;
+    }
+
+    if (matches.length > 1) {
+      log.error(
+        {
+          provider: data.provider,
+          channelType: data.channelType ?? 'AUTO',
+          externalAccountId: data.externalAccountId,
+          matchCount: matches.length,
+        },
+        'Ambiguous active channel mapping for externalAccountId; refusing to route',
+      );
+      return null;
+    }
+
+    return matches[0] ?? null;
   }
 
   // Only allow account-less fallback when explicitly scoped to a workspaceId
   // (e.g., workspace-specific webhook endpoint). Never route across tenants.
-  if (data.workspaceId) {
+  if (data.workspaceId && data.channelType) {
     return prisma.channel.findFirst({
       where: {
         workspaceId: data.workspaceId,

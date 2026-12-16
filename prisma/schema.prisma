@@ -178,7 +178,7 @@ model Channel {
   workspace     Workspace      @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
   conversations Conversation[]
 
-  @@unique([type, provider, externalAccountId])
+  @@unique([provider, externalAccountId])
   @@index([workspaceId])
   @@index([workspaceId, type])
   @@index([externalAccountId])

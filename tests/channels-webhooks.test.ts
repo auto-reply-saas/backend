@@ -13,6 +13,7 @@ import {
   cleanupTestUsers,
   cleanupTestWorkspaces,
   createTestApp,
+  testMocks,
 } from './setup';
 
 describe('Channels & Webhooks', () => {
@@ -83,6 +84,14 @@ describe('Channels & Webhooks', () => {
     widgetPublicKey = widgetBody.channel.widgetPublicKey;
 
     const secretToken = `secret_wa_token_${suffix}`;
+    testMocks.composioConnectedAccountsGet.mockResolvedValueOnce({
+      id: `conn_${suffix}`,
+      status: 'ACTIVE',
+      userId: workspaceId,
+      toolkit: { slug: 'whatsapp' },
+      authConfig: { id: 'ac_test_wa' },
+    });
+
     const composioRes = await app.inject({
       method: 'POST',
       url: `/api/v1/workspaces/${workspaceId}/channels`,

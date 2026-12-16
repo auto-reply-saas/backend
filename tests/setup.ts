@@ -12,6 +12,11 @@ const mocks = vi.hoisted(() => {
   const composioToolsGetRaw = vi.fn();
   const composioToolsGetRawBySlug = vi.fn();
   const composioTriggersVerifyWebhook = vi.fn();
+  const composioTriggersListActive = vi.fn();
+  const composioTriggersCreate = vi.fn();
+  const composioTriggersEnable = vi.fn();
+  const composioConnectedAccountsGet = vi.fn();
+  const composioConnectedAccountsList = vi.fn();
 
   return {
     groqChatCreate,
@@ -24,6 +29,11 @@ const mocks = vi.hoisted(() => {
     composioToolsGetRaw,
     composioToolsGetRawBySlug,
     composioTriggersVerifyWebhook,
+    composioTriggersListActive,
+    composioTriggersCreate,
+    composioTriggersEnable,
+    composioConnectedAccountsGet,
+    composioConnectedAccountsList,
   };
 });
 
@@ -83,6 +93,13 @@ vi.mock('@composio/core', () => {
     };
     public triggers = {
       verifyWebhook: mocks.composioTriggersVerifyWebhook,
+      listActive: mocks.composioTriggersListActive,
+      create: mocks.composioTriggersCreate,
+      enable: mocks.composioTriggersEnable,
+    };
+    public connectedAccounts = {
+      get: mocks.composioConnectedAccountsGet,
+      list: mocks.composioConnectedAccountsList,
     };
   }
 
@@ -166,6 +183,12 @@ export function resetDefaultMocks(): void {
     version: 'V3',
     payload: { triggerSlug: 'WHATSAPP_NEW_MESSAGE' },
   });
+
+  mocks.composioTriggersListActive.mockReset().mockResolvedValue({ items: [] });
+  mocks.composioTriggersCreate.mockReset().mockResolvedValue({ triggerId: 'trg_default_1' });
+  mocks.composioTriggersEnable.mockReset().mockResolvedValue({ status: 'success' });
+  mocks.composioConnectedAccountsGet.mockReset().mockResolvedValue(null);
+  mocks.composioConnectedAccountsList.mockReset().mockResolvedValue({ items: [] });
 }
 
 beforeEach(() => {
