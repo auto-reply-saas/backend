@@ -5,6 +5,7 @@ import type { AiToolDefinition } from '../ai/providers/groq.provider';
 import { prisma } from '../config/db';
 import { env } from '../config/env';
 import { redis } from '../config/redis';
+import { boundedOperation, withComposioTriggerLease } from '../utils/composio-trigger-lease';
 import { verifyHmacSha256 } from '../utils/crypto';
 import { BadRequestError, ExternalServiceError, ForbiddenError } from '../utils/errors';
 import { createLogger } from '../utils/logger';
@@ -701,123 +702,112 @@ export class ComposioAdapter implements ChannelAdapter {
     };
   }
 
-  public async ensureInboundTrigger(params: {
-    workspaceId: string;
-    connectedAccountId: string;
-    toolkit: string;
-  }): Promise<{
-    triggerStatus: 'ACTIVE' | 'FAILED' | 'UNSUPPORTED';
-    triggerSlug: string | null;
-    triggerId: string | null;
-    triggerError: string | null;
-  }> {
-    const resolvedToolkit = params.toolkit.trim().toLowerCase();
-    const defaultTriggerSlug = resolveSupportedInboundTriggerSlug(resolvedToolkit);
-
-    if (!defaultTriggerSlug) {
-      return {
-        triggerStatus: 'UNSUPPORTED',
-        triggerSlug: null,
-        triggerId: null,
-        triggerError: null,
-      };
-    }
-
-    const composio = await getComposioClient();
-    const lockKey = `composio:trigger:lock:${params.connectedAccountId}`;
-    const acquired = await redis.set(lockKey, '1', 'EX', 30, 'NX').catch(() => 'OK');
-    if (acquired !== 'OK') {
-      // Another concurrent sync is registering triggers for this connection; wait briefly and inspect active triggers
-      await new Promise((resolve) => setTimeout(resolve, 250));
-    }
-
-    try {
-      const activeList = await composio.triggers.listActive({
-        connectedAccountIds: [params.connectedAccountId],
-        triggerNames: [defaultTriggerSlug],
+  private async listAccountTriggers(
+    composio: ComposioClientType, accountId: string, triggerSlug?: string,
+  ) {
+    type Page = Awaited<ReturnType<ComposioClientType['triggers']['listActive']>>;
+    const items: Page['items'] = [];
+    let cursor: string | undefined;
+    const seen = new Set<string>();
+    do {
+      const page: Page = await boundedOperation(composio.triggers.listActive({
+        connectedAccountIds: [accountId], showDisabled: true, ...(triggerSlug ? { triggerNames: [triggerSlug] } : {}),
+        ...(cursor ? { cursor } : {}),
+      }, { signal: AbortSignal.timeout(9_000) }), 10_000, 'Composio trigger listing timed out').catch(() => {
+        throw new Error('Composio trigger listing could not be verified; retry later');
       });
-      const existingTrigger = activeList.items?.[0];
+      items.push(...(page.items ?? []));
+      const next = page.nextCursor;
+      cursor = next || undefined;
+      if (cursor && (seen.size >= 20 || seen.has(cursor))) throw new Error('Could not list all Composio triggers');
+      if (cursor) seen.add(cursor);
+    } while (cursor);
+    return items;
+  }
 
-      let triggerId: string | null = null;
-      if (existingTrigger) {
-        triggerId = existingTrigger.id;
-        if (existingTrigger.disabledAt) {
-          await composio.triggers.enable(existingTrigger.id);
+  public async ensureInboundTrigger(params: {
+    workspaceId: string; connectedAccountId: string; toolkit: string;
+  }): Promise<{
+    triggerStatus: 'ACTIVE' | 'FAILED' | 'UNSUPPORTED'; triggerSlug: string | null;
+    triggerId: string | null; triggerError: string | null;
+  }> {
+    const triggerSlug = resolveSupportedInboundTriggerSlug(params.toolkit);
+    if (!triggerSlug) return { triggerStatus: 'UNSUPPORTED', triggerSlug, triggerId: null, triggerError: null };
+    try {
+      return await withComposioTriggerLease(redis, params.connectedAccountId, async (lease) => {
+        const composio = await getComposioClient();
+        const items = await this.listAccountTriggers(composio, params.connectedAccountId, triggerSlug);
+        const existing = items.find((item) => !item.disabledAt) ?? items[0];
+        let id = existing?.id;
+        if (!existing || existing.disabledAt) {
+          await lease.checkpoint();
+          try {
+            if (existing) {
+              const result = await boundedOperation(composio.triggers.enable(existing.id, { signal: AbortSignal.any([lease.signal, AbortSignal.timeout(11_000)]) }), 12_000, 'Composio enable timed out');
+              if (result.status !== 'success') throw new Error('Composio did not confirm trigger enable');
+            } else {
+              const result = await boundedOperation(composio.triggers.create(params.workspaceId, triggerSlug, {
+                connectedAccountId: params.connectedAccountId,
+              }, { signal: AbortSignal.any([lease.signal, AbortSignal.timeout(11_000)]) }), 12_000, 'Composio create timed out');
+              id = result?.triggerId;
+              if (!id) throw new Error('Composio did not confirm trigger creation');
+            }
+            await lease.checkpoint();
+          } catch {
+            lease.markUncertain();
+            throw new Error('Composio trigger mutation not confirmed; retry after reconciliation');
+          }
+        } else {
+          await lease.checkpoint();
         }
-      } else {
-        const createdTrigger = await composio.triggers.create(
-          params.workspaceId,
-          defaultTriggerSlug,
-          {
-            connectedAccountId: params.connectedAccountId,
-          },
-        );
-        triggerId =
-          createdTrigger && typeof createdTrigger.triggerId === 'string'
-            ? createdTrigger.triggerId
-            : null;
-      }
-
-      return {
-        triggerStatus: 'ACTIVE',
-        triggerSlug: defaultTriggerSlug,
-        triggerId,
-        triggerError: null,
-      };
+        if (!id) throw new Error('Composio did not return a trigger ID');
+        return { triggerStatus: 'ACTIVE', triggerSlug, triggerId: id, triggerError: null };
+      });
     } catch (err) {
-      const triggerError =
-        err instanceof Error ? err.message : 'Failed to register Composio inbound trigger';
-      log.warn(
-        {
-          workspaceId: params.workspaceId,
-          toolkit: resolvedToolkit,
-          triggerSlug: defaultTriggerSlug,
-          connectedAccountId: params.connectedAccountId,
-          err: triggerError,
-        },
-        'Composio inbound trigger registration failed',
-      );
+      log.warn({ workspaceId: params.workspaceId, toolkit: params.toolkit }, 'Composio inbound trigger not confirmed');
       return {
-        triggerStatus: 'FAILED',
-        triggerSlug: defaultTriggerSlug,
-        triggerId: null,
-        triggerError,
+        triggerStatus: 'FAILED', triggerSlug, triggerId: null,
+        triggerError: err instanceof Error ? err.message : 'Failed to register Composio inbound trigger',
       };
-    } finally {
-      if (acquired === 'OK') {
-        await redis.del(lockKey).catch(() => undefined);
-      }
     }
   }
 
-  public async disableInboundTriggers(params: {
-    connectedAccountId: string;
-  }): Promise<{ disabledCount: number }> {
-    if (!env.COMPOSIO_API_KEY) {
-      return { disabledCount: 0 };
-    }
+  public async disableInboundTriggers(params: { connectedAccountId: string }): Promise<{
+    status: 'DISABLED' | 'PARTIAL' | 'FAILED'; disabledCount: number; failedCount: number; error: string | null;
+  }> {
+    let disabledCount = 0;
+    let failedCount = 0;
     try {
-      const composio = await getComposioClient();
-      const activeList = await composio.triggers.listActive({
-        connectedAccountIds: [params.connectedAccountId],
-      });
-      let disabledCount = 0;
-      for (const item of activeList.items ?? []) {
-        if (!item.disabledAt) {
-          await composio.triggers.disable(item.id).catch(() => undefined);
-          disabledCount += 1;
+      if (!env.COMPOSIO_API_KEY) throw new Error('Composio API key is not configured');
+      await withComposioTriggerLease(redis, params.connectedAccountId, async (lease) => {
+        const composio = await getComposioClient();
+        const items = (await this.listAccountTriggers(composio, params.connectedAccountId)).filter((item) => !item.disabledAt);
+        for (const item of items) {
+          try {
+            await lease.checkpoint();
+            try {
+              const result = await boundedOperation(composio.triggers.disable(item.id, { signal: AbortSignal.any([lease.signal, AbortSignal.timeout(11_000)]) }), 12_000, 'Composio disable timed out');
+              if (result.status !== 'success') throw new Error('Composio did not confirm trigger disable');
+              await lease.checkpoint();
+              disabledCount++;
+            } catch {
+              lease.markUncertain();
+              throw new Error('Composio trigger disable not confirmed; retry after reconciliation');
+            }
+          } catch (err) {
+            failedCount = items.length - disabledCount;
+            throw err;
+          }
         }
-      }
-      return { disabledCount };
+        await lease.checkpoint();
+      });
+      return { status: 'DISABLED', disabledCount, failedCount, error: null };
     } catch (err) {
-      log.warn(
-        {
-          connectedAccountId: params.connectedAccountId,
-          err: err instanceof Error ? err.message : err,
-        },
-        'Failed to disable Composio inbound triggers during disconnect/deactivation',
-      );
-      return { disabledCount: 0 };
+      log.warn({ connectedAccountId: params.connectedAccountId }, 'Composio external disable incomplete');
+      return {
+        status: disabledCount > 0 ? 'PARTIAL' : 'FAILED', disabledCount, failedCount,
+        error: err instanceof Error ? err.message : 'Composio trigger disabling did not finish',
+      };
     }
   }
 

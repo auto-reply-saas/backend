@@ -4,6 +4,8 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { adapterRegistry } from '../src/adapters/registry';
 import { prisma } from '../src/config/db';
 import { env } from '../src/config/env';
+import { channelIdentity } from '../src/modules/channels/channel-identity';
+import { conversationsService } from '../src/modules/conversations/conversations.service';
 import { processInboundJob } from '../src/workers/inbound.worker';
 import { inboundQueue } from '../src/workers/queues';
 import {
@@ -345,7 +347,7 @@ describe('Composio Integration Security & Reliability Hardening', () => {
     const meta3 = sync3.json<{ channel: { metadata: Record<string, unknown> } }>().channel
       .metadata;
     expect(meta3.triggerStatus).toBe('FAILED');
-    expect(meta3.triggerError).toContain('Trigger quota exceeded');
+    expect(meta3.triggerError).toContain('not confirmed');
   });
 
   it('routes generic POST /webhooks/composio end-to-end to WhatsApp, Instagram, Gmail, and metadata-only accounts, while rejecting conflicting IDs', async () => {
@@ -570,7 +572,7 @@ describe('Composio Integration Security & Reliability Hardening', () => {
       payload: { isActive: false },
     });
     expect(deactivateRes.statusCode).toBe(200);
-    expect(testMocks.composioTriggersDisable).toHaveBeenCalledWith('trg_ig_1');
+    expect(testMocks.composioTriggersDisable).toHaveBeenCalledWith('trg_ig_1', expect.objectContaining({ signal: expect.any(AbortSignal) }));
     const deactivatedMeta = deactivateRes.json<{
       channel: { isActive: boolean; metadata: Record<string, unknown> };
     }>().channel;
@@ -601,7 +603,7 @@ describe('Composio Integration Security & Reliability Hardening', () => {
       payload: { isActive: true },
     });
     expect(reconnectRes.statusCode).toBe(200);
-    expect(testMocks.composioTriggersEnable).toHaveBeenCalledWith('trg_ig_1');
+    expect(testMocks.composioTriggersEnable).toHaveBeenCalledWith('trg_ig_1', expect.objectContaining({ signal: expect.any(AbortSignal) }));
     const reconnectedMeta = reconnectRes.json<{
       channel: { isActive: boolean; metadata: Record<string, unknown> };
     }>().channel;
@@ -654,4 +656,100 @@ describe('Composio Integration Security & Reliability Hardening', () => {
     ).rejects.toThrow(/belongs to another workspace/i);
     expect(testMocks.composioToolsExecute).not.toHaveBeenCalled();
   });
+
+  it('rejects replacing an authorized account with history, but permits renaming and separate connections', async () => {
+    const original = await prisma.channel.findFirstOrThrow({
+      where: { workspaceId: workspaceAId, externalAccountId: 'conn_wa_valid_' + suffix },
+      include: { conversations: { include: { messages: true } } },
+    });
+    expect(original.conversations.flatMap((c) => c.messages).length).toBeGreaterThan(0);
+    const other = 'conn_wa_identity_' + suffix;
+    const headers = { authorization: 'Bearer ' + tokenA };
+    const url = '/api/v1/workspaces/' + workspaceAId + '/channels/' + original.id;
+    testMocks.composioConnectedAccountsGet.mockResolvedValueOnce({
+      id: other, status: 'ACTIVE', userId: workspaceAId, toolkit: { slug: 'whatsapp' },
+    });
+    const swapped = await app.inject({ method: 'PATCH', url, headers, payload: { externalAccountId: other } });
+    expect(swapped.statusCode).toBe(409);
+    expect(swapped.json().error.code).toBe('CHANNEL_IDENTITY_CONFLICT');
+    testMocks.composioConnectedAccountsGet.mockResolvedValueOnce({
+      id: original.externalAccountId, status: 'ACTIVE', userId: workspaceAId, toolkit: { slug: 'whatsapp' },
+    });
+    const renamed = await app.inject({ method: 'PATCH', url, headers, payload: { name: 'Renamed support' } });
+    expect(renamed.statusCode).toBe(200);
+    testMocks.composioConnectedAccountsGet.mockResolvedValueOnce({
+      id: other, status: 'ACTIVE', userId: workspaceAId, toolkit: { slug: 'whatsapp' },
+    });
+    const connected = await app.inject({
+      method: 'POST', url: '/api/v1/workspaces/' + workspaceAId + '/channels/composio/sync',
+      headers, payload: { connectionId: other, channelType: 'WHATSAPP' },
+    });
+    expect(connected.statusCode).toBe(200);
+    expect(connected.json().channel.id).not.toBe(original.id);
+    const final = await prisma.channel.findUniqueOrThrow({
+      where: { id: original.id }, include: { conversations: { include: { messages: true } } },
+    });
+    expect(final.externalAccountId).toBe(original.externalAccountId);
+    expect(final.conversations.flatMap((c) => c.messages.map((m) => m.id)).sort())
+      .toEqual(original.conversations.flatMap((c) => c.messages.map((m) => m.id)).sort());
+  });
+
+  it('reports partial external disable and still blocks inbound to the locally disabled channel', async () => {
+    const id = 'conn_ig_disable_' + suffix;
+    const channel = await prisma.channel.create({ data: {
+      workspaceId: workspaceAId, type: 'INSTAGRAM', provider: 'COMPOSIO', name: 'Partial disable', externalAccountId: id,
+    } });
+    testMocks.composioTriggersListActive.mockResolvedValueOnce({
+      items: [{ id: 'trigger-part-one', disabledAt: null }, { id: 'trigger-part-two', disabledAt: null }],
+    });
+    testMocks.composioTriggersDisable.mockResolvedValueOnce({ status: 'success' }).mockRejectedValueOnce(new Error('offline'));
+    const response = await app.inject({
+      method: 'PATCH', url: '/api/v1/workspaces/' + workspaceAId + '/channels/' + channel.id,
+      headers: { authorization: 'Bearer ' + tokenA }, payload: { isActive: false },
+    });
+    expect(response.statusCode).toBe(200);
+    expect(response.json().channel).toMatchObject({
+      isActive: false, metadata: { triggerStatus: 'PARTIAL', triggerFailedCount: 1 },
+    });
+    const externalMessageId = 'ignored-inbound-' + suffix;
+    await processInboundJob({ data: {
+      provider: 'COMPOSIO', externalAccountId: id,
+      receivedAt: new Date().toISOString(), rawPayload: { data: { id: externalMessageId, from: 'sender', text: 'Hello' } },
+    } });
+    expect(await prisma.message.count({ where: { workspaceId: workspaceAId, externalMessageId } })).toBe(0);
+  });
+
+
+  it('serializes first account binding against incoming conversation creation', async () => {
+    const channel = await prisma.channel.create({ data: {
+      workspaceId: workspaceAId, type: 'WHATSAPP', provider: 'NATIVE', name: 'Unbound race',
+    } });
+    const contact = await prisma.contact.create({ data: {
+      workspaceId: workspaceAId, channelType: 'WHATSAPP', externalId: 'race-contact-' + suffix,
+    } });
+    const [patch, conversation] = await Promise.all([
+      app.inject({
+        method: 'PATCH', url: '/api/v1/workspaces/' + workspaceAId + '/channels/' + channel.id,
+        headers: { authorization: 'Bearer ' + tokenA }, payload: { externalAccountId: 'race-account-' + suffix },
+      }),
+      conversationsService.findOrCreateForInbound({
+        workspaceId: workspaceAId, channelId: channel.id, contactId: contact.id,
+        preview: 'Racing the bind', expectedIdentity: channelIdentity(channel, {}),
+      }),
+    ]);
+    expect([200, 409]).toContain(patch.statusCode);
+    const saved = await prisma.channel.findUniqueOrThrow({
+      where: { id: channel.id }, include: { conversations: true },
+    });
+    if (patch.statusCode === 200) {
+      expect(conversation).toBeNull();
+      expect(saved.externalAccountId).toBe('race-account-' + suffix);
+      expect(saved.conversations).toHaveLength(0);
+    } else {
+      expect(conversation).not.toBeNull();
+      expect(saved.externalAccountId).toBeNull();
+      expect(saved.conversations).toHaveLength(1);
+    }
+  });
+
 });

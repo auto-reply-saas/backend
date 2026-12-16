@@ -4,6 +4,7 @@ import { adapterRegistry } from '../adapters/registry';
 import { aiRouter } from '../ai/router';
 import { prisma } from '../config/db';
 import { createRedisConnection } from '../config/redis';
+import { channelIdentity } from '../modules/channels/channel-identity';
 import { channelsService } from '../modules/channels/channels.service';
 import { contactsService } from '../modules/contacts/contacts.service';
 import { isConversationAiActive } from '../modules/conversations/conversation-mode';
@@ -189,7 +190,12 @@ export async function processInboundJob(job: Pick<Job<InboundJobData>, 'data'>):
       channelId: channel.id,
       contactId: contact.id,
       preview: previewText,
+      expectedIdentity: channelIdentity(channel, adapterContext.config),
     });
+    if (!conversation) {
+      log.info({ channelId: channel.id }, 'Channel became inactive or changed before inbound persistence');
+      continue;
+    }
 
     let message;
     try {

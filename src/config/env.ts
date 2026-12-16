@@ -1,5 +1,6 @@
 import 'dotenv/config';
 import { z } from 'zod';
+import { resolveIsolatedTestConnections } from './test-isolation';
 
 const envSchema = z.object({
   NODE_ENV: z.enum(['development', 'test', 'production']).default('development'),
@@ -52,23 +53,9 @@ if (!parsed.success) {
   throw new Error(`Invalid environment configuration:\n${formatted}`);
 }
 
-const resolvedData = { ...parsed.data };
-
-if (resolvedData.NODE_ENV === 'test') {
-  if (resolvedData.TEST_DATABASE_URL) {
-    resolvedData.DATABASE_URL = resolvedData.TEST_DATABASE_URL;
-    process.env.DATABASE_URL = resolvedData.TEST_DATABASE_URL;
-  } else if (/(^|[._/@-])prod(uction)?([._/@-]|$)/i.test(resolvedData.DATABASE_URL)) {
-    throw new Error(
-      'Refusing to run tests against a production-looking DATABASE_URL. Configure TEST_DATABASE_URL for an isolated test database.',
-    );
-  }
-
-  if (resolvedData.TEST_REDIS_URL) {
-    resolvedData.REDIS_URL = resolvedData.TEST_REDIS_URL;
-    process.env.REDIS_URL = resolvedData.TEST_REDIS_URL;
-  }
-}
+const resolvedData = parsed.data.NODE_ENV === 'test'
+  ? { ...parsed.data, ...resolveIsolatedTestConnections(parsed.data) }
+  : parsed.data;
 
 export const env = resolvedData;
 export type Env = typeof env;

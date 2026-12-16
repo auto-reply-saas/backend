@@ -1,6 +1,8 @@
 import type { ConversationModeOverride, Prisma } from '@prisma/client';
 import { prisma } from '../../config/db';
 import { emitToConversation, emitToWorkspace } from '../../realtime/dashboard.gateway';
+import { decryptJson } from '../../utils/crypto';
+import { channelIdentity, sameChannelIdentity, type ChannelIdentity } from '../channels/channel-identity';
 import { NotFoundError } from '../../utils/errors';
 import {
   getEffectiveConversationMode,
@@ -30,27 +32,66 @@ export class ConversationsService {
     channelId: string;
     contactId: string;
     preview: string;
+    expectedIdentity: ChannelIdentity;
   }) {
     const workspace = await this.getWorkspaceMode(params.workspaceId);
 
-    const existing = await prisma.conversation.findFirst({
-      where: {
-        workspaceId: params.workspaceId,
-        channelId: params.channelId,
-        contactId: params.contactId,
-        status: { notIn: ['CLOSED'] },
-      },
-      orderBy: { lastMessageAt: 'desc' },
-    });
+    return prisma.$transaction(async (tx) => {
+      await tx.$queryRaw`SELECT "id" FROM "Channel" WHERE "id" = ${params.channelId} AND "workspaceId" = ${params.workspaceId} FOR UPDATE`;
+      const channel = await tx.channel.findFirst({
+        where: { id: params.channelId, workspaceId: params.workspaceId, isActive: true },
+      });
+      if (!channel) return null;
+      const config = channel.encryptedConfig
+        ? decryptJson<Record<string, unknown>>(channel.encryptedConfig) : {};
+      config.widgetPublicKey ??= channel.widgetPublicKey;
+      if (!sameChannelIdentity(params.expectedIdentity, channelIdentity(channel, config))) return null;
+      const existing = await tx.conversation.findFirst({
+        where: {
+          workspaceId: params.workspaceId,
+          channelId: params.channelId,
+          contactId: params.contactId,
+          status: { notIn: ['CLOSED'] },
+        },
+        orderBy: { lastMessageAt: 'desc' },
+      });
 
-    if (existing) {
-      const updated = await prisma.conversation.update({
-        where: { id: existing.id },
+      if (existing) {
+        const updated = await tx.conversation.update({
+          where: { id: existing.id },
+          data: {
+            status: existing.status === 'RESOLVED' ? 'OPEN' : existing.status,
+            lastMessageAt: new Date(),
+            lastMessagePreview: params.preview.slice(0, 200),
+            unreadCount: { increment: 1 },
+          },
+          include: {
+            channel: true,
+            contact: true,
+            assignedTo: {
+              include: {
+                user: { select: { id: true, name: true, email: true, avatarUrl: true } },
+              },
+            },
+          },
+        });
+        return {
+          ...updated,
+          effectiveMode: getEffectiveConversationMode(workspace, updated),
+        };
+      }
+
+      const created = await tx.conversation.create({
         data: {
-          status: existing.status === 'RESOLVED' ? 'OPEN' : existing.status,
+          workspaceId: params.workspaceId,
+          channelId: params.channelId,
+          contactId: params.contactId,
+          status: 'OPEN',
+          aiPaused: false,
+          modeOverride: 'INHERIT',
           lastMessageAt: new Date(),
           lastMessagePreview: params.preview.slice(0, 200),
-          unreadCount: { increment: 1 },
+          unreadCount: 1,
         },
         include: {
           channel: true,
@@ -62,39 +103,12 @@ export class ConversationsService {
           },
         },
       });
+
       return {
-        ...updated,
-        effectiveMode: getEffectiveConversationMode(workspace, updated),
+        ...created,
+        effectiveMode: getEffectiveConversationMode(workspace, created),
       };
-    }
-
-    const created = await prisma.conversation.create({
-      data: {
-        workspaceId: params.workspaceId,
-        channelId: params.channelId,
-        contactId: params.contactId,
-        status: 'OPEN',
-        aiPaused: false,
-        modeOverride: 'INHERIT',
-        lastMessageAt: new Date(),
-        lastMessagePreview: params.preview.slice(0, 200),
-        unreadCount: 1,
-      },
-      include: {
-        channel: true,
-        contact: true,
-        assignedTo: {
-          include: {
-            user: { select: { id: true, name: true, email: true, avatarUrl: true } },
-          },
-        },
-      },
-    });
-
-    return {
-      ...created,
-      effectiveMode: getEffectiveConversationMode(workspace, created),
-    };
+    }, { isolationLevel: 'ReadCommitted', maxWait: 10_000, timeout: 90_000 });
   }
 
   public async list(workspaceId: string, query: ListConversationsQuery) {

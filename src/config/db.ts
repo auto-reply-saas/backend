@@ -17,6 +17,7 @@ function isTransientConnectionError(err: unknown): boolean {
 
 function createPrismaClient() {
   const base = new PrismaClient({
+    datasourceUrl: env.DATABASE_URL,
     log: env.NODE_ENV === 'development' ? ['warn', 'error'] : ['error'],
   });
 
@@ -48,9 +49,9 @@ const globalForPrisma = globalThis as unknown as {
 };
 
 export const prisma: ExtendedPrismaClient =
-  globalForPrisma.prisma ?? createPrismaClient();
+  env.NODE_ENV === 'test' ? createPrismaClient() : globalForPrisma.prisma ?? createPrismaClient();
 
-if (env.NODE_ENV !== 'production') {
+if (env.NODE_ENV === 'development') {
   globalForPrisma.prisma = prisma;
 }
 
