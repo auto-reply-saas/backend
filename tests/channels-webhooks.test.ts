@@ -364,4 +364,109 @@ describe('Channels & Webhooks', () => {
       await redis.del(`outbound:sent:${outboundMsg.id}`);
     }
   });
+
+  it('cancels queued AI outbound message when workspace/conversation is in Normal Mode and refuses to re-send DISPATCHING messages', async () => {
+    const channel = await prisma.channel.findFirstOrThrow({
+      where: { workspaceId, type: 'WHATSAPP', provider: 'COMPOSIO' },
+    });
+    const contact = await prisma.contact.create({
+      data: {
+        workspaceId,
+        channelType: 'WHATSAPP',
+        externalId: `normal_cancel_${suffix}`,
+        name: 'Normal Mode User',
+      },
+    });
+    const conversation = await prisma.conversation.create({
+      data: {
+        workspaceId,
+        channelId: channel.id,
+        contactId: contact.id,
+        status: 'HUMAN_REQUIRED',
+        aiPaused: true,
+        modeOverride: 'FORCE_NORMAL',
+      },
+    });
+    const aiMsg = await prisma.message.create({
+      data: {
+        workspaceId,
+        conversationId: conversation.id,
+        senderType: 'AI',
+        contentType: 'TEXT',
+        body: 'Queued AI reply that should be cancelled',
+        deliveryStatus: 'PENDING',
+      },
+    });
+    const dispatchingMsg = await prisma.message.create({
+      data: {
+        workspaceId,
+        conversationId: conversation.id,
+        senderType: 'AGENT',
+        contentType: 'TEXT',
+        body: 'Already in-flight message',
+        deliveryStatus: 'DISPATCHING',
+      },
+    });
+
+    const adapter = adapterRegistry.getAdapter('WHATSAPP', 'COMPOSIO');
+    const sendSpy = vi.spyOn(adapter, 'sendMessage').mockResolvedValue({
+      delivered: true,
+      externalMessageId: `ext_should_not_send_${suffix}`,
+    });
+
+    try {
+      await processOutboundJob({
+        data: { workspaceId, conversationId: conversation.id, messageId: aiMsg.id },
+      });
+      await processOutboundJob({
+        data: { workspaceId, conversationId: conversation.id, messageId: dispatchingMsg.id },
+      });
+
+      expect(sendSpy).not.toHaveBeenCalled();
+
+      const cancelled = await prisma.message.findUniqueOrThrow({ where: { id: aiMsg.id } });
+      expect(cancelled.deliveryStatus).toBe('CANCELLED');
+    } finally {
+      sendSpy.mockRestore();
+    }
+  });
+
+  it('extracts Composio metadata.connected_account_id in webhook route', async () => {
+    const prevSecret = env.COMPOSIO_WEBHOOK_SECRET;
+    (env as { COMPOSIO_WEBHOOK_SECRET: string }).COMPOSIO_WEBHOOK_SECRET = 'test_composio_secret';
+
+    try {
+      const payload = {
+        type: 'WHATSAPP_NEW_MESSAGE',
+        metadata: {
+          connected_account_id: `conn_${suffix}`,
+        },
+        data: {
+          from: '+15551230000',
+          text: 'Metadata account id test',
+        },
+      };
+      const raw = JSON.stringify(payload);
+      const sig = crypto
+        .createHmac('sha256', 'test_composio_secret')
+        .update(raw)
+        .digest('hex');
+
+      const res = await app.inject({
+        method: 'POST',
+        url: '/webhooks/composio',
+        headers: {
+          'content-type': 'application/json',
+          'x-composio-signature': sig,
+        },
+        payload: raw,
+      });
+      expect(res.statusCode).toBe(200);
+      const jobs = await inboundQueue.getJobs(['waiting', 'active', 'delayed', 'completed']);
+      const matchedJob = jobs.find((j) => j.data.externalAccountId === `conn_${suffix}`);
+      expect(matchedJob).toBeDefined();
+    } finally {
+      (env as { COMPOSIO_WEBHOOK_SECRET: string }).COMPOSIO_WEBHOOK_SECRET = prevSecret;
+    }
+  });
 });

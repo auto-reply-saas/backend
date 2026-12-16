@@ -32,13 +32,40 @@ function extractMetaAccountId(payload: unknown): string | undefined {
 function extractComposioAccountId(payload: unknown): string | undefined {
   if (!payload || typeof payload !== 'object') return undefined;
   const obj = payload as {
-    data?: { connectionId?: string; connectedAccountId?: string };
+    data?: {
+      connectionId?: string;
+      connectedAccountId?: string;
+      connection_id?: string;
+      connected_account_id?: string;
+    };
+    payload?: {
+      connectionId?: string;
+      connectedAccountId?: string;
+      connection_id?: string;
+      connected_account_id?: string;
+    };
+    metadata?: {
+      connected_account_id?: string;
+      connection_id?: string;
+      connectedAccountId?: string;
+      connectionId?: string;
+    };
     connection_id?: string;
     connected_account_id?: string;
   };
   return (
     obj.data?.connectedAccountId ??
     obj.data?.connectionId ??
+    obj.data?.connected_account_id ??
+    obj.data?.connection_id ??
+    obj.payload?.connectedAccountId ??
+    obj.payload?.connectionId ??
+    obj.payload?.connected_account_id ??
+    obj.payload?.connection_id ??
+    obj.metadata?.connected_account_id ??
+    obj.metadata?.connection_id ??
+    obj.metadata?.connectedAccountId ??
+    obj.metadata?.connectionId ??
     obj.connected_account_id ??
     obj.connection_id
   );

@@ -69,9 +69,11 @@ enum MessageContentType {
 
 enum DeliveryStatus {
   PENDING
+  DISPATCHING
   SENT
   DELIVERED
   FAILED
+  CANCELLED
 }
 
 enum TicketPriority {
@@ -176,6 +178,7 @@ model Channel {
   workspace     Workspace      @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
   conversations Conversation[]
 
+  @@unique([type, provider, externalAccountId])
   @@index([workspaceId])
   @@index([workspaceId, type])
   @@index([externalAccountId])

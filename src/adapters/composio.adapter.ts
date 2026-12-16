@@ -583,7 +583,19 @@ export class ComposioAdapter implements ChannelAdapter {
       if (!matched && connectionId) {
         const fetched = await composio.connectedAccounts.get(connectionId).catch(() => null);
         if (fetched && fetched.status === 'ACTIVE') {
-          matched = fetched;
+          const fetchedRecord = fetched as unknown as {
+            userId?: string;
+            entityId?: string;
+          };
+          const ownerId = fetchedRecord.userId ?? fetchedRecord.entityId;
+          if (ownerId && ownerId !== composioUserId) {
+            throw new BadRequestError(
+              'Unauthorized: Composio connection belongs to a different workspace',
+            );
+          }
+          if (ownerId === composioUserId) {
+            matched = fetched;
+          }
         }
       }
 
