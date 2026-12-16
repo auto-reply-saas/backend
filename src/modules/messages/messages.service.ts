@@ -3,7 +3,7 @@ import { prisma } from '../../config/db';
 import { emitToConversation, emitToWorkspace } from '../../realtime/dashboard.gateway';
 import { cloudinaryService } from '../../storage/cloudinary.service';
 import { NotFoundError } from '../../utils/errors';
-import { outboundQueue } from '../../workers/queues';
+import { announceCommittedOutbound, publishOutboundMessage } from '../../workers/outbound-publication';
 import { getEffectiveConversationMode } from '../conversations/conversation-mode';
 import type { ListMessagesQuery, SendAgentMessageInput } from './messages.schemas';
 
@@ -32,6 +32,7 @@ export class MessagesService {
 
     const items = await prisma.message.findMany({
       where: { workspaceId, conversationId },
+      omit: { outboundReceipt: true, outboundClaimId: true, outboundClaimExpiresAt: true, outboundSubmitStartedAt: true },
       take: query.limit + 1,
       ...(query.cursor ? { cursor: { id: query.cursor }, skip: 1 } : {}),
       orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
@@ -95,32 +96,34 @@ export class MessagesService {
     ]);
     const result = { message, updatedConversation };
 
-    await outboundQueue.add('dispatch-agent-message', {
+    await publishOutboundMessage('dispatch-agent-message', {
       workspaceId,
       conversationId,
       messageId: result.message.id,
+    }, result.message.outboundAttemptCount);
+
+    await announceCommittedOutbound(result.message.id, async () => {
+      const workspace = await prisma.workspace.findUnique({
+        where: { id: workspaceId },
+        select: { operationMode: true, aiEnabled: true },
+      });
+
+      const enrichedConversation = workspace
+        ? {
+            ...result.updatedConversation,
+            effectiveMode: getEffectiveConversationMode(workspace, result.updatedConversation),
+          }
+        : result.updatedConversation;
+
+      await Promise.all([
+        emitToConversation(workspaceId, conversationId, 'message:new', {
+          message: result.message,
+        }),
+        emitToWorkspace(workspaceId, 'conversation:updated', {
+          conversation: enrichedConversation,
+        }),
+      ]);
     });
-
-    const workspace = await prisma.workspace.findUnique({
-      where: { id: workspaceId },
-      select: { operationMode: true, aiEnabled: true },
-    });
-
-    const enrichedConversation = workspace
-      ? {
-          ...result.updatedConversation,
-          effectiveMode: getEffectiveConversationMode(workspace, result.updatedConversation),
-        }
-      : result.updatedConversation;
-
-    await Promise.all([
-      emitToConversation(workspaceId, conversationId, 'message:new', {
-        message: result.message,
-      }),
-      emitToWorkspace(workspaceId, 'conversation:updated', {
-        conversation: enrichedConversation,
-      }),
-    ]);
 
     return result.message;
   }

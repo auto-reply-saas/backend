@@ -1,10 +1,10 @@
-import Redis from 'ioredis';
+import Redis, { type RedisOptions } from 'ioredis';
 import { env } from './env';
 import { createLogger } from '../utils/logger';
 
 const log = createLogger({ module: 'redis' });
 
-export function createRedisConnection(connectionName = 'default'): Redis {
+export function createRedisConnection(connectionName = 'default', options: RedisOptions = {}): Redis {
   const client = new Redis(env.REDIS_URL, {
     connectionName,
     maxRetriesPerRequest: null,
@@ -13,6 +13,7 @@ export function createRedisConnection(connectionName = 'default'): Redis {
       const delay = Math.min(times * 200, 3000);
       return delay;
     },
+    ...options,
   });
 
   client.on('connect', () => {

@@ -20,6 +20,8 @@ import {
   type InboundJobData,
 } from './queues';
 
+import { reconcileNativeWhatsAppDeliveries } from './whatsapp-outbound-receipts';
+
 const log = createLogger({ module: 'inbound-worker' });
 
 async function resolveTargetChannel(data: InboundJobData): Promise<Channel | null> {
@@ -83,6 +85,9 @@ async function resolveTargetChannel(data: InboundJobData): Promise<Channel | nul
 }
 
 export async function processInboundJob(job: Pick<Job<InboundJobData>, 'data'>): Promise<void> {
+  if (job.data.authenticatedWhatsAppStatus && job.data.channelType === 'WHATSAPP' && job.data.provider === 'NATIVE') {
+    await reconcileNativeWhatsAppDeliveries(job.data.rawPayload);
+  }
   const channel = await resolveTargetChannel(job.data);
   if (!channel) {
     log.warn(

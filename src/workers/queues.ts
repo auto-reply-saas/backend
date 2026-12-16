@@ -14,6 +14,7 @@ export const QUEUE_NAMES = {
 } as const;
 
 export interface InboundJobData {
+  authenticatedWhatsAppStatus?: boolean;
   workspaceId?: string;
   channelId?: string;
   channelType?: NormalizedChannelType;
@@ -62,6 +63,9 @@ const defaultJobOptions: JobsOptions = {
 };
 
 const queueConnection = createRedisConnection('bullmq-queues');
+const outboundQueueConnection = createRedisConnection('outbound-publication', {
+  maxRetriesPerRequest: 1, enableOfflineQueue: false, commandTimeout: 2_000,
+});
 
 export const inboundQueue = new Queue<InboundJobData>(QUEUE_NAMES.INBOUND, {
   connection: queueConnection,
@@ -76,7 +80,7 @@ export const aiReplyQueue = new Queue<AiReplyJobData>(QUEUE_NAMES.AI_REPLY, {
 });
 
 export const outboundQueue = new Queue<OutboundJobData>(QUEUE_NAMES.OUTBOUND, {
-  connection: queueConnection,
+  connection: outboundQueueConnection,
   prefix: BULLMQ_PREFIX,
   defaultJobOptions,
 });
@@ -107,6 +111,7 @@ export async function closeQueues(): Promise<void> {
     kbIngestQueue.close(),
     leadExtractQueue.close(),
   ]);
+  outboundQueueConnection.disconnect();
   if (queueConnection.status !== 'end') {
     await queueConnection.quit();
   }

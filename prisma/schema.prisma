@@ -74,6 +74,7 @@ enum DeliveryStatus {
   DELIVERED
   FAILED
   CANCELLED
+  UNCERTAIN
 }
 
 enum TicketPriority {
@@ -255,6 +256,14 @@ model Message {
   metadata          Json               @default("{}")
   createdAt         DateTime           @default(now())
 
+  outboundAttemptCount    Int       @default(0)
+  outboundClaimId         String?
+  outboundClaimExpiresAt  DateTime?
+  outboundSubmitStartedAt DateTime?
+  outboundNextAttemptAt   DateTime?
+  outboundFailureCode     String?
+  outboundReceipt         Json?
+
   workspace    Workspace    @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
   conversation Conversation @relation(fields: [conversationId], references: [id], onDelete: Cascade)
 
@@ -262,6 +271,8 @@ model Message {
   @@index([workspaceId])
   @@index([workspaceId, conversationId, createdAt])
   @@index([externalMessageId])
+  @@index([deliveryStatus, outboundNextAttemptAt, id], map: "Message_outbound_due_idx")
+  @@index([deliveryStatus, outboundClaimExpiresAt, id], map: "Message_outbound_claim_idx")
 }
 
 model Ticket {

@@ -6,6 +6,7 @@ import { createInboundWorker } from './workers/inbound.worker';
 import { createKbIngestWorker } from './workers/kb-ingest.worker';
 import { createLeadExtractWorker } from './workers/lead-extract.worker';
 import { createOutboundWorker } from './workers/outbound.worker';
+import { startOutboundRecovery } from './workers/outbound.recovery';
 import { closeQueues } from './workers/queues';
 
 async function bootstrapWorkers(): Promise<void> {
@@ -16,6 +17,7 @@ async function bootstrapWorkers(): Promise<void> {
   const outboundWorker = createOutboundWorker();
   const kbIngestWorker = createKbIngestWorker();
   const leadExtractWorker = createLeadExtractWorker();
+  const stopOutboundRecovery = startOutboundRecovery();
 
   const workers = [
     inboundWorker,
@@ -29,8 +31,12 @@ async function bootstrapWorkers(): Promise<void> {
     'All BullMQ background workers started',
   );
 
+  let shuttingDown = false;
   const shutdown = async (signal: string) => {
+    if (shuttingDown) return;
+    shuttingDown = true;
     logger.info({ signal }, 'Shutting down BullMQ workers gracefully');
+    await stopOutboundRecovery();
     await Promise.allSettled(workers.map((w) => w.close()));
     await closeQueues();
     await disconnectRedis();

@@ -9,7 +9,7 @@ import { conversationsService } from '../modules/conversations/conversations.ser
 import { ticketsService } from '../modules/tickets/tickets.service';
 import { emitToConversation, emitToWorkspace } from '../realtime/dashboard.gateway';
 import { createLogger } from '../utils/logger';
-import { outboundQueue } from '../workers/queues';
+import { announceCommittedOutbound, publishOutboundMessage } from '../workers/outbound-publication';
 import type { AiChatMessage, AiToolDefinition } from './providers/groq.provider';
 import { ragService } from './rag.service';
 import { aiRouter } from './router';
@@ -463,32 +463,34 @@ export class AgentRunner {
     ]);
     const result = { message, conversation };
 
-    await outboundQueue.add('dispatch-ai-message', {
+    await publishOutboundMessage('dispatch-ai-message', {
       workspaceId: params.workspaceId,
       conversationId: params.conversationId,
       messageId: result.message.id,
+    }, message.outboundAttemptCount);
+
+    await announceCommittedOutbound(message.id, async () => {
+      const workspace = await prisma.workspace.findUnique({
+        where: { id: params.workspaceId },
+        select: { operationMode: true, aiEnabled: true },
+      });
+
+      const enrichedConversation = workspace
+        ? {
+            ...result.conversation,
+            effectiveMode: getEffectiveConversationMode(workspace, result.conversation),
+          }
+        : result.conversation;
+
+      await Promise.all([
+        emitToConversation(params.workspaceId, params.conversationId, 'message:new', {
+          message: result.message,
+        }),
+        emitToWorkspace(params.workspaceId, 'conversation:updated', {
+          conversation: enrichedConversation,
+        }),
+      ]);
     });
-
-    const workspace = await prisma.workspace.findUnique({
-      where: { id: params.workspaceId },
-      select: { operationMode: true, aiEnabled: true },
-    });
-
-    const enrichedConversation = workspace
-      ? {
-          ...result.conversation,
-          effectiveMode: getEffectiveConversationMode(workspace, result.conversation),
-        }
-      : result.conversation;
-
-    await Promise.all([
-      emitToConversation(params.workspaceId, params.conversationId, 'message:new', {
-        message: result.message,
-      }),
-      emitToWorkspace(params.workspaceId, 'conversation:updated', {
-        conversation: enrichedConversation,
-      }),
-    ]);
   }
 }
 

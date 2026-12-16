@@ -67,8 +67,24 @@ export interface UnifiedOutboundMessage {
   metadata?: Record<string, unknown>;
 }
 
+export type OutboundProviderDisposition = 'TRANSIENT' | 'PERMANENT' | 'UNCERTAIN';
+
+export class OutboundProviderError extends Error {
+  constructor(
+    public readonly disposition: OutboundProviderDisposition,
+    public readonly reasonCode: string,
+    safeMessage = reasonCode,
+  ) {
+    super(safeMessage);
+    this.name = 'OutboundProviderError';
+  }
+}
+
 export interface OutboundSendResult {
   externalMessageId: string;
+  /** True only when the provider explicitly confirmed acceptance. */
+  accepted?: boolean;
+  /** True only when customer delivery is confirmed, not merely accepted. */
   delivered: boolean;
   rawResponse?: Record<string, unknown>;
 }

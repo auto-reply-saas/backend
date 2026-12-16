@@ -1,7 +1,8 @@
 import { env } from '../config/env';
 import { verifyHmacSha256 } from '../utils/crypto';
-import { ExternalServiceError } from '../utils/errors';
+import { asProviderMessageId, readMetaSendResponse } from './outbound-provider-evidence';
 import {
+  OutboundProviderError,
   type AdapterActionInput,
   type AdapterActionResult,
   type AdapterContext,
@@ -152,10 +153,10 @@ export class InstagramNativeAdapter implements ChannelAdapter {
       'me';
 
     if (!accessToken) {
-      throw new ExternalServiceError(
-        'Instagram',
-        'Missing accessToken in channel configuration',
-      );
+      throw new OutboundProviderError('PERMANENT', 'META_CHANNEL_CONFIGURATION_MISSING');
+    }
+    if (!message.recipientExternalId.trim()) {
+      throw new OutboundProviderError('PERMANENT', 'META_RECIPIENT_MISSING');
     }
 
     const messagePayload: Record<string, unknown> =
@@ -179,6 +180,8 @@ export class InstagramNativeAdapter implements ChannelAdapter {
       `https://graph.facebook.com/v21.0/${igAccountId}/messages`,
       {
         method: 'POST',
+        redirect: 'error',
+        signal: AbortSignal.timeout(15_000),
         headers: {
           Authorization: `Bearer ${accessToken}`,
           'Content-Type': 'application/json',
@@ -190,24 +193,12 @@ export class InstagramNativeAdapter implements ChannelAdapter {
       },
     );
 
-    const data = (await response.json()) as {
-      message_id?: string;
-      error?: { message: string };
-    };
-
-    if (!response.ok) {
-      throw new ExternalServiceError(
-        'Instagram',
-        data.error?.message ?? `HTTP ${response.status}`,
-        data,
-      );
+    const data = await readMetaSendResponse(response);
+    const externalMessageId = asProviderMessageId(data.message_id);
+    if (!externalMessageId) {
+      throw new OutboundProviderError('UNCERTAIN', 'META_RECEIPT_UNCONFIRMED');
     }
-
-    return {
-      externalMessageId: data.message_id ?? `ig_out_${Date.now()}`,
-      delivered: true,
-      rawResponse: data as unknown as Record<string, unknown>,
-    };
+    return { externalMessageId, accepted: true, delivered: false };
   }
 
   public async executeAction(

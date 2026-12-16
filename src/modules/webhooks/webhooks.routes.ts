@@ -2,6 +2,7 @@ import type { FastifyInstance, FastifyRequest } from 'fastify';
 import { adapterRegistry } from '../../adapters/registry';
 import type { NormalizedChannelType, NormalizedProviderType } from '../../adapters/types';
 import { prisma } from '../../config/db';
+import { env } from '../../config/env';
 import { BadRequestError, UnauthorizedError } from '../../utils/errors';
 import { createLogger } from '../../utils/logger';
 import { inboundQueue } from '../../workers/queues';
@@ -132,6 +133,7 @@ export async function webhookRoutes(fastify: FastifyInstance): Promise<void> {
     await inboundQueue.add('whatsapp-native-inbound', {
       channelType: 'WHATSAPP',
       provider: 'NATIVE',
+      authenticatedWhatsAppStatus: Boolean(env.META_APP_SECRET),
       externalAccountId: extractMetaAccountId(request.body),
       rawPayload: request.body,
       receivedAt: new Date().toISOString(),

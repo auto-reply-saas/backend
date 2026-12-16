@@ -94,7 +94,9 @@ export class WebWidgetAdapter implements ChannelAdapter {
     message: UnifiedOutboundMessage,
     context: AdapterContext,
   ): Promise<OutboundSendResult> {
-    const externalMessageId = `widget_out_${crypto.randomUUID()}`;
+    // This is a correlation ID, not a guarantee that a viewer saw the event.
+    const key = message.metadata?.idempotencyKey;
+    const externalMessageId = `widget_out_${typeof key === 'string' && key ? key : crypto.randomUUID()}`;
 
     await emitToWidgetVisitor(context.workspaceId, message.recipientExternalId, 'message:new', {
       id: externalMessageId,
@@ -108,7 +110,8 @@ export class WebWidgetAdapter implements ChannelAdapter {
 
     return {
       externalMessageId,
-      delivered: true,
+      accepted: true,
+      delivered: false,
       rawResponse: { transport: 'socket.io-widget' },
     };
   }

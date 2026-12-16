@@ -8,8 +8,10 @@ import { redis } from '../config/redis';
 import { boundedOperation, withComposioTriggerLease } from '../utils/composio-trigger-lease';
 import { verifyHmacSha256 } from '../utils/crypto';
 import { BadRequestError, ExternalServiceError, ForbiddenError } from '../utils/errors';
+import { composioReceiptId, readResponseObject } from './outbound-provider-evidence';
 import { createLogger } from '../utils/logger';
 import {
+  OutboundProviderError,
   type AdapterActionInput,
   type AdapterActionResult,
   type AdapterContext,
@@ -196,6 +198,7 @@ export class ComposioAdapter implements ChannelAdapter {
     connectionId?: string;
     toolkit?: string;
     expectedChannelType?: ChannelType | NormalizedChannelType;
+    outboundPreflight?: boolean;
   }): Promise<ValidatedComposioConnection> {
     const composio = await getComposioClient();
     const composioUserId = params.workspaceId;
@@ -218,9 +221,19 @@ export class ComposioAdapter implements ChannelAdapter {
     let matched: ComposioAccountRecord | null = null;
 
     if (requestedConnectionId) {
-      const fetched = await composio.connectedAccounts
-        .get(requestedConnectionId)
-        .catch(() => null);
+      const fetched = await (params.outboundPreflight
+        ? composio.connectedAccounts.get(requestedConnectionId, { signal: AbortSignal.timeout(8_000) })
+        : composio.connectedAccounts.get(requestedConnectionId))
+        .catch((error: unknown) => {
+          if (params.outboundPreflight) {
+            const record = readResponseObject(error);
+            const status = record?.status ?? readResponseObject(record?.response)?.status;
+            if (![400, 401, 403, 404].includes(Number(status))) {
+              throw new OutboundProviderError('TRANSIENT', 'COMPOSIO_ACCOUNT_CHECK_UNAVAILABLE');
+            }
+          }
+          return null;
+        });
 
       if (!fetched) {
         throw new BadRequestError(
@@ -630,32 +643,54 @@ export class ComposioAdapter implements ChannelAdapter {
     message: UnifiedOutboundMessage,
     context: AdapterContext,
   ): Promise<OutboundSendResult> {
-    const composio = await getComposioClient();
+    if (!env.COMPOSIO_API_KEY) {
+      throw new OutboundProviderError('PERMANENT', 'COMPOSIO_CHANNEL_CONFIGURATION_MISSING');
+    }
+    let composio: ComposioClientType;
+    try {
+      composio = await getComposioClient();
+    } catch {
+      throw new OutboundProviderError('TRANSIENT', 'COMPOSIO_CLIENT_UNAVAILABLE');
+    }
     const actionSlug = resolveDefaultSendAction(context.channelType, context);
     if (
       typeof context.config.composioUserId === 'string' &&
       context.config.composioUserId.trim() &&
       context.config.composioUserId.trim() !== context.workspaceId
     ) {
-      throw new ForbiddenError('Composio user identity does not match workspace');
+      throw new OutboundProviderError('PERMANENT', 'COMPOSIO_ACCOUNT_UNAUTHORIZED');
     }
-    const composioUserId = context.workspaceId;
 
-    const connectedAccountId =
-      (typeof context.config.connectedAccountId === 'string' &&
-        context.config.connectedAccountId) ||
-      context.externalAccountId ||
-      undefined;
-
+    const configuredAccountId = typeof context.config.connectedAccountId === 'string'
+      ? context.config.connectedAccountId.trim() : '';
+    if (context.externalAccountId && configuredAccountId && configuredAccountId !== context.externalAccountId) {
+      throw new OutboundProviderError('PERMANENT', 'COMPOSIO_ACCOUNT_MAPPING_CONFLICT');
+    }
+    const connectedAccountId = context.externalAccountId || configuredAccountId;
     if (!connectedAccountId) {
-      throw new BadRequestError('Composio channel is missing a connectedAccountId');
+      throw new OutboundProviderError('PERMANENT', 'COMPOSIO_CHANNEL_CONFIGURATION_MISSING');
+    }
+    if (!message.recipientExternalId.trim()) {
+      throw new OutboundProviderError('PERMANENT', 'COMPOSIO_RECIPIENT_MISSING');
     }
 
-    await this.validateWorkspaceConnection({
-      workspaceId: context.workspaceId,
-      connectionId: connectedAccountId,
-      expectedChannelType: context.channelType,
-    });
+    try {
+      const verified = await this.validateWorkspaceConnection({
+        workspaceId: context.workspaceId,
+        connectionId: connectedAccountId,
+        expectedChannelType: context.channelType,
+        outboundPreflight: true,
+      });
+      if (verified.connectedAccountId !== connectedAccountId) {
+        throw new OutboundProviderError('PERMANENT', 'COMPOSIO_ACCOUNT_MAPPING_CONFLICT');
+      }
+    } catch (err) {
+      if (err instanceof OutboundProviderError) throw err;
+      if (err instanceof BadRequestError || err instanceof ForbiddenError) {
+        throw new OutboundProviderError('PERMANENT', 'COMPOSIO_ACCOUNT_UNAUTHORIZED', err.message);
+      }
+      throw new OutboundProviderError('TRANSIENT', 'COMPOSIO_ACCOUNT_CHECK_UNAVAILABLE');
+    }
 
     const actionArguments: Record<string, unknown> =
       context.channelType === 'EMAIL'
@@ -676,30 +711,22 @@ export class ComposioAdapter implements ChannelAdapter {
           };
 
     const result = await composio.tools.execute(actionSlug, {
-      userId: composioUserId,
+      userId: context.workspaceId,
       connectedAccountId,
       arguments: actionArguments,
       dangerouslySkipVersionCheck: true,
-    });
+    }, { signal: AbortSignal.timeout(15_000) });
 
+    // A bridge-level error can occur after the upstream accepted the send.
+    // Without a structured, authoritative rejection or receipt we cannot retry.
     if (!result.successful) {
-      throw new ExternalServiceError(
-        'Composio',
-        result.error ?? `Failed executing ${actionSlug}`,
-        result,
-      );
+      throw new OutboundProviderError('UNCERTAIN', 'COMPOSIO_SUBMISSION_UNCONFIRMED');
     }
-
-    const responseData = (result.data ?? {}) as Record<string, unknown>;
-    const externalMessageId =
-      pickString(responseData, ['id', 'messageId', 'message_id']) ??
-      `comp_out_${crypto.randomUUID()}`;
-
-    return {
-      externalMessageId,
-      delivered: true,
-      rawResponse: responseData,
-    };
+    const externalMessageId = composioReceiptId(result.data, context.channelType);
+    if (!externalMessageId) {
+      throw new OutboundProviderError('UNCERTAIN', 'COMPOSIO_RECEIPT_UNCONFIRMED');
+    }
+    return { externalMessageId, accepted: true, delivered: false };
   }
 
   private async listAccountTriggers(
