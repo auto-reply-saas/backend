@@ -8,6 +8,7 @@ import { channelIdentity } from '../src/modules/channels/channel-identity';
 import { conversationsService } from '../src/modules/conversations/conversations.service';
 import { redis } from '../src/config/redis';
 import { processChannelLifecycle } from '../src/modules/channels/channel-lifecycle.runner';
+import { CHANNEL_MAX_ATTEMPTS } from '../src/modules/channels/channel-lifecycle.state';
 import { processInboundJob } from '../src/workers/inbound.worker';
 import { inboundQueue } from '../src/workers/queues';
 import {
@@ -776,7 +777,8 @@ describe('Composio Integration Security & Reliability Hardening', () => {
     let finish: () => void = () => {};
     const entered = new Promise<void>((resolve) => { enter = resolve; });
     const held = new Promise<void>((resolve) => { finish = resolve; });
-    const activation = vi.spyOn(remote, 'ensureInboundTrigger').mockImplementationOnce(async () => {
+    const activation = vi.spyOn(remote, 'ensureInboundTrigger').mockImplementationOnce(async ({ beforeMutation }) => {
+      await beforeMutation?.();
       enter();
       await held;
       return { triggerStatus: 'ACTIVE', triggerSlug: 'INSTAGRAM_NEW_MESSAGE', triggerId: 'old-enable', triggerError: null };
@@ -810,6 +812,44 @@ describe('Composio Integration Security & Reliability Hardening', () => {
       await enabling;
       auth.mockRestore(); activation.mockRestore(); disable.mockRestore();
     }
+  });
+
+
+  it('seals concurrent recovery at the retry limit and permits a newly authorized attempt', async () => {
+    const id = 'conn_lifecycle_budget_' + suffix;
+    const channel = await prisma.channel.create({ data: {
+      workspaceId: workspaceAId, type: 'INSTAGRAM', provider: 'COMPOSIO', name: 'Retry budget',
+      externalAccountId: id, isActive: false,
+    } });
+    const initial = await prisma.channelLifecycle.create({ data: {
+      workspaceId: workspaceAId, channelId: channel.id, operationId: 'budget-' + suffix,
+      desired: 'DEACTIVATE', requestedAt: new Date(0), status: 'RUNNING',
+      attemptCount: CHANNEL_MAX_ATTEMPTS, leaseExpiresAt: new Date(0), claimId: 'expired', verifyAfterAt: new Date(0),
+    } });
+    const remote = adapterRegistry.getComposioAdapter();
+    const auth = vi.spyOn(remote, 'validateWorkspaceConnection').mockResolvedValue({
+      connectedAccountId: id, toolkit: 'instagram', authConfigId: null, status: 'ACTIVE', composioEntityId: workspaceAId,
+    });
+    const disable = vi.spyOn(remote, 'disableInboundTriggers').mockResolvedValue({
+      status: 'DISABLED', disabledCount: 0, failedCount: 0, error: null,
+    });
+    try {
+      await Promise.all(Array.from({ length: 6 }, () => processChannelLifecycle(channel.id)));
+      expect(auth).not.toHaveBeenCalled();
+      expect(disable).not.toHaveBeenCalled();
+      expect(await prisma.channelLifecycle.findUniqueOrThrow({ where: { channelId: channel.id } }))
+        .toMatchObject({ status: 'FAILED', attemptCount: CHANNEL_MAX_ATTEMPTS, claimId: null, nextAttemptAt: null, verifyAfterAt: null });
+      const response = await app.inject({
+        method: 'PATCH', url: '/api/v1/workspaces/' + workspaceAId + '/channels/' + channel.id,
+        headers: { authorization: 'Bearer ' + tokenA }, payload: { isActive: false },
+      });
+      expect(response.statusCode).toBe(200);
+      expect(response.json().channel.isActive).toBe(false);
+      const current = await prisma.channelLifecycle.findUniqueOrThrow({ where: { channelId: channel.id } });
+      expect(current.operationId).not.toBe(initial.operationId);
+      expect(current).toMatchObject({ status: 'SUCCEEDED', desired: 'DEACTIVATE', version: initial.version + 1, attemptCount: 1 });
+      expect(disable).toHaveBeenCalledTimes(1);
+    } finally { auth.mockRestore(); disable.mockRestore(); }
   });
 
   it('archives a disconnected channel and reconnects its original identity and history', async () => {

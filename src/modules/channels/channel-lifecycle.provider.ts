@@ -21,6 +21,7 @@ interface ProviderInput {
   toolkit?: string;
   desired: ChannelLifecycleIntent;
   assertCurrent: () => Promise<void>;
+  beforeMutation: () => Promise<void>;
   prevalidated?: ValidatedComposioConnection;
 }
 
@@ -47,20 +48,19 @@ export async function runChannelLifecycleProvider(input: ProviderInput): Promise
       (activate && connection.status !== 'ACTIVE')) {
     return { readiness: 'FAILED', retryable: false, error: 'Composio account mapping or status no longer valid' };
   }
-  // Mark the external phase only after validation, and repeat that fence
-  // inside the provider's trigger lease before each mutating request.
+  // Keep ownership checks separate from evidence that a mutation may have run.
   await input.assertCurrent();
   if (activate) {
     const result = await adapter.ensureInboundTrigger({
       workspaceId: input.workspaceId, connectedAccountId: input.connectedAccountId,
-      toolkit: connection.toolkit, beforeMutation: input.assertCurrent,
+      toolkit: connection.toolkit, beforeMutation: input.beforeMutation,
     });
     return { readiness: result.triggerStatus, retryable: result.triggerStatus === 'FAILED',
       error: result.triggerStatus === 'FAILED' ? 'Composio trigger registration not confirmed; reconciliation scheduled' : null,
       triggerId: result.triggerId, triggerSlug: result.triggerSlug };
   }
   const result = await adapter.disableInboundTriggers({
-    connectedAccountId: input.connectedAccountId, beforeMutation: input.assertCurrent,
+    connectedAccountId: input.connectedAccountId, beforeMutation: input.beforeMutation,
   });
   return { readiness: result.status, retryable: result.status !== 'DISABLED',
     error: result.status === 'PARTIAL' ? 'Some Composio triggers were not confirmed disabled'

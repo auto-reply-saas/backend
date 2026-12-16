@@ -45,6 +45,15 @@ remote failures eventually require operator review and an explicit retry.
 An already-disabled account is ownership-checked before disabling its
 triggers; revoked/unverifiable ownership does not permit blind remote actions.
 
+The budget is six mutation-capable claims per operation, including abandoned
+claims and delayed verification while there is budget left. PostgreSQL compares
+the observed attempt count in the same update that acquires the claim. At
+exhaustion no scheduled provider checks or mutation retries run; an expired
+final claim is finalized without calling Composio. A confirmed late result
+can settle only the same operation and attempt, without another provider call.
+It cannot override a newer authorized intent. Remote state without confirmation
+remains uncertain until a new authorized request establishes a new budget.
+
 Migration `0005_channel_lifecycle_reconciliation` adds the lifecycle table,
 due indexes and disconnect timestamp. Existing channels and message histories
 are not migrated destructively. No frontend changes are required to run, but

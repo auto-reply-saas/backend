@@ -30,9 +30,11 @@ export function isLifecycleDue(row: Pick<ChannelLifecycle, 'status' | 'leaseExpi
 }
 
 export function coalesceLifecycleIntent(
-  row: Pick<ChannelLifecycle, 'desired' | 'status' | 'nextAttemptAt'> | null, desired: ChannelLifecycleIntent,
+  row: Pick<ChannelLifecycle, 'desired' | 'status' | 'nextAttemptAt' | 'attemptCount' | 'leaseExpiresAt'> | null, desired: ChannelLifecycleIntent,
 ): boolean {
   return !!row && row.desired === desired && (
+    row.attemptCount < CHANNEL_MAX_ATTEMPTS || (row.status === 'RUNNING' && !!row.leaseExpiresAt && row.leaseExpiresAt > new Date())
+  ) && (
     row.status === 'QUEUED' || row.status === 'RUNNING' ||
     ((row.status === 'RETRY' || row.status === 'PARTIAL') && row.nextAttemptAt !== null)
   );

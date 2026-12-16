@@ -9,7 +9,7 @@ vi.mock('../src/config/db',()=>({prisma:{
 vi.mock('../src/modules/channels/channel-lifecycle.provider',()=>({runChannelLifecycleProvider:m.remote}));
 vi.mock('../src/utils/logger',()=>({createLogger:()=>({warn(){}})}));
 import { processChannelLifecycle } from '../src/modules/channels/channel-lifecycle.runner';
-import { coalesceLifecycleIntent, isLifecycleDue, stageChannelLifecycle } from '../src/modules/channels/channel-lifecycle.state';
+import { CHANNEL_MAX_ATTEMPTS, coalesceLifecycleIntent, isLifecycleDue, stageChannelLifecycle } from '../src/modules/channels/channel-lifecycle.state';
 
 const past=()=>new Date(Date.now()-1000);
 let row:ChannelLifecycle;
@@ -45,7 +45,7 @@ beforeEach(()=>{
 });
 describe('channel lifecycle reconciliation', ()=>{
   it('executes remote work outside every database transaction',async()=>{
-    m.remote.mockImplementationOnce(async(input)=>{expect(depth).toBe(0);await input.assertCurrent();return active;});
+    m.remote.mockImplementationOnce(async(input)=>{expect(depth).toBe(0);await input.beforeMutation();return active;});
     await processChannelLifecycle('ch');
     expect(row.status).toBe('SUCCEEDED');
     expect(channel.isActive).toBe(true);
@@ -68,7 +68,7 @@ describe('channel lifecycle reconciliation', ()=>{
   });
   it('does not let a stale activation overwrite the latest committed local deactivation',async()=>{
     m.remote.mockImplementationOnce(async(input)=>{
-      await input.assertCurrent();
+      await input.beforeMutation();
       Object.assign(row,{operationId:'disable-op',version:2,desired:'DEACTIVATE',status:'QUEUED',attemptCount:0,nextAttemptAt:past()});
       channel.isActive=false;return active;
     }).mockResolvedValueOnce(disabled);
@@ -120,7 +120,7 @@ describe('channel lifecycle reconciliation', ()=>{
   it('schedules current disable again if an older timed-out activation completes late', async () => {
     let finish: () => void = () => {};
     const held = new Promise<void>((resolve) => {finish=resolve;});
-    m.remote.mockImplementationOnce(async(input)=>{await input.assertCurrent();await held;return active;})
+    m.remote.mockImplementationOnce(async(input)=>{await input.beforeMutation();await held;return active;})
       .mockResolvedValueOnce(disabled);
     await processChannelLifecycle('ch',{providerDeadlineMs:5});
     expect(row.status).toBe('RETRY');
@@ -132,6 +132,109 @@ describe('channel lifecycle reconciliation', ()=>{
     await vi.waitFor(()=>expect(row.status).toBe('QUEUED'));
     expect(row.desired).toBe('DEACTIVATE');
     expect(channel).toMatchObject({isActive:false,metadata:{triggerStatus:'PENDING'}});
+  });
+
+  it('stores final-attempt late confirmation without another provider call', async () => {
+    row.attemptCount = CHANNEL_MAX_ATTEMPTS - 1;
+    let finish!: () => void;
+    const held = new Promise<void>(resolve => { finish = resolve; });
+    m.remote.mockImplementationOnce(async input => { await input.beforeMutation(); await held; return active; });
+    await processChannelLifecycle('ch', { providerDeadlineMs: 5 });
+    expect(row).toMatchObject({ status:'FAILED', attemptCount:CHANNEL_MAX_ATTEMPTS, nextAttemptAt:null, verifyAfterAt:null });
+    finish();
+    await vi.waitFor(() => expect(row).toMatchObject({ status:'SUCCEEDED', attemptCount:CHANNEL_MAX_ATTEMPTS, nextAttemptAt:null }));
+    expect(channel).toMatchObject({ isActive:true, metadata:{ triggerId:'trigger' } });
+    await processChannelLifecycle('ch');
+    expect(m.remote).toHaveBeenCalledTimes(1);
+  });
+
+  it('seals an expired final RUNNING claim with concurrent recovery workers', async () => {
+    Object.assign(row,{ attemptCount:CHANNEL_MAX_ATTEMPTS, status:'RUNNING', claimId:'lost', leaseExpiresAt:past(),
+      desired:'DEACTIVATE', nextAttemptAt:null, verifyAfterAt:past() });
+    await Promise.all(Array.from({ length:8 }, () => processChannelLifecycle('ch')));
+    expect(row).toMatchObject({ status:'FAILED', desired:'DEACTIVATE', attemptCount:CHANNEL_MAX_ATTEMPTS,
+      claimId:null, leaseExpiresAt:null, nextAttemptAt:null, verifyAfterAt:null });
+    expect(channel.isActive).toBe(false);
+    expect(m.remote).not.toHaveBeenCalled();
+    expect(m.update).toHaveBeenCalledTimes(1);
+  });
+
+  it('lets only one worker acquire the final mutation-capable claim', async () => {
+    Object.assign(row,{ attemptCount:CHANNEL_MAX_ATTEMPTS-1, status:'RUNNING', claimId:'lost', leaseExpiresAt:past(),
+      nextAttemptAt:null });
+    m.remote.mockResolvedValue({ readiness:'FAILED', retryable:true });
+    await Promise.all(Array.from({ length:8 }, () => processChannelLifecycle('ch')));
+    expect(row).toMatchObject({ status:'FAILED', attemptCount:CHANNEL_MAX_ATTEMPTS, nextAttemptAt:null, verifyAfterAt:null });
+    expect(m.remote).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not spend mutation budget on a legacy delayed verification after exhaustion', async () => {
+    Object.assign(row,{ attemptCount:CHANNEL_MAX_ATTEMPTS, status:'SUCCEEDED', nextAttemptAt:past(), verifyAfterAt:past() });
+    channel.isActive=true;
+    await processChannelLifecycle('ch');
+    expect(row).toMatchObject({ status:'SUCCEEDED', attemptCount:CHANNEL_MAX_ATTEMPTS, nextAttemptAt:null, verifyAfterAt:null });
+    expect(channel.isActive).toBe(true);
+    expect(m.remote).not.toHaveBeenCalled();
+  });
+
+  it('ignores repeated older success responses after the latest disable exhausts its budget', async () => {
+    row.attemptCount = CHANNEL_MAX_ATTEMPTS - 2;
+    const finish: Array<() => void> = [];
+    m.remote.mockImplementation(async input => {
+      await input.beforeMutation();
+      await new Promise<void>(resolve => { finish.push(resolve); });
+      return active;
+    });
+    await processChannelLifecycle('ch', { providerDeadlineMs: 20 });
+    row.nextAttemptAt=past();
+    await processChannelLifecycle('ch', { providerDeadlineMs: 20 });
+    Object.assign(row,{ operationId:'latest-disable', version:2, desired:'DEACTIVATE', status:'FAILED',
+      nextAttemptAt:null, verifyAfterAt:null });
+    for (const release of finish) release();
+    await vi.waitFor(() => expect(m.tx).toHaveBeenCalledTimes(4));
+    await vi.waitFor(() => expect(row.lastError).toMatch(/older provider operation/));
+    await processChannelLifecycle('ch');
+    expect(row).toMatchObject({ operationId:'latest-disable', desired:'DEACTIVATE', status:'FAILED',
+      attemptCount:CHANNEL_MAX_ATTEMPTS, nextAttemptAt:null });
+    expect(channel.isActive).toBe(false);
+    expect(m.remote).toHaveBeenCalledTimes(2);
+  });
+
+  it('blocks the mutation boundary when slow read-only work returns after timeout', async () => {
+    row.attemptCount=CHANNEL_MAX_ATTEMPTS-1;
+    let finish!: () => void;
+    let ended!: () => void;
+    const held=new Promise<void>(resolve => { finish=resolve; });
+    const observed=new Promise<void>(resolve => { ended=resolve; });
+    const mutation=vi.fn();
+    m.remote.mockImplementationOnce(async input => {
+      await held;
+      try { await input.beforeMutation(); mutation(); return active; }
+      finally { ended(); }
+    });
+    await processChannelLifecycle('ch',{ providerDeadlineMs:5 });
+    finish();
+    await observed;
+    expect(mutation).not.toHaveBeenCalled();
+    expect(row).toMatchObject({ status:'FAILED', attemptCount:CHANNEL_MAX_ATTEMPTS, nextAttemptAt:null });
+  });
+
+  it('starts a fresh budget on a new authorized request after exhaustion', async () => {
+    Object.assign(row,{ attemptCount:CHANNEL_MAX_ATTEMPTS, status:'FAILED', nextAttemptAt:null });
+    const upsert = vi.fn(async ({update}) => {
+      Object.assign(row,update,{ version:row.version+1 });
+      return structuredClone(row);
+    });
+    const tx = { ...sqlModel, channelLifecycle:{ ...sqlModel.channelLifecycle, upsert } } as unknown as Parameters<typeof stageChannelLifecycle>[0];
+    const stored = channel as unknown as Parameters<typeof stageChannelLifecycle>[1];
+    const next = await stageChannelLifecycle(tx,stored,'ACTIVATE',new Date());
+    expect(next).toMatchObject({ version:2, attemptCount:0, desired:'ACTIVATE', status:'QUEUED' });
+    expect(next.operationId).not.toBe('old-op');
+    m.remote.mockResolvedValueOnce(active);
+    await processChannelLifecycle('ch',{ expectedOperationId:'old-op' });
+    expect(m.remote).not.toHaveBeenCalled();
+    await processChannelLifecycle('ch',{ expectedOperationId:next.operationId });
+    expect(row).toMatchObject({ status:'SUCCEEDED', attemptCount:1 });
   });
 
 });
