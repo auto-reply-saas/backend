@@ -3,6 +3,8 @@ import type { FastifyInstance } from 'fastify';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { agentRunner } from '../src/ai/agent.runner';
 import { prisma } from '../src/config/db';
+import { channelIdentity } from '../src/modules/channels/channel-identity';
+import { channelsService } from '../src/modules/channels/channels.service';
 import { contactsService } from '../src/modules/contacts/contacts.service';
 import { conversationsService } from '../src/modules/conversations/conversations.service';
 import { outboundQueue } from '../src/workers/queues';
@@ -76,12 +78,15 @@ describe('Conversations, Human Handoff, AI Escalation & Sequential Tickets', () 
       name: 'Sophia Turner',
     });
 
+    const channel = await prisma.channel.findFirstOrThrow({ where: { id: channelId, workspaceId } });
     const conversation = await conversationsService.findOrCreateForInbound({
       workspaceId,
       channelId,
       contactId: contact.id,
       preview: 'What are the fees for the spring course?',
+      expectedIdentity: channelIdentity(channel, channelsService.toAdapterContext(channel).config),
     });
+    if (!conversation) throw new Error('Expected a conversation for the active handoff test channel');
     conversationId = conversation.id;
 
     const inboundMsg = await prisma.message.create({

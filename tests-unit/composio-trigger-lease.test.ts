@@ -47,7 +47,7 @@ describe('Composio trigger lease', () => {
   it('does not mutate if acquisition times out or a competing owner holds the lock', async () => {
     const {client, set, replace} = mockRedis();
     const mutate = vi.fn();
-    set.mockImplementationOnce(() => new Promise(() => undefined));
+    set.mockImplementationOnce(() => new Promise<"OK" | null>(() => undefined));
     await expect(withLease(client, 'account', mutate, { commandMs: 5 })).rejects.toThrow();
     replace('other');
     await expect(withLease(client, 'account', mutate, { attempts: 2, delayMs: 2 })).rejects.toThrow(/busy/);

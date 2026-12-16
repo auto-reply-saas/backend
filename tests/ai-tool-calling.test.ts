@@ -405,14 +405,7 @@ describe('Feature #2: Real AI Agent Tool Calling via Composio Bridge', () => {
       },
     });
 
-    const composioAdapter = adapterRegistry.getAdapter('CUSTOM', 'COMPOSIO') as {
-      executeWorkspaceTool: (params: {
-        workspaceId: string;
-        toolName: string;
-        args: Record<string, unknown>;
-        connectionId?: string;
-      }) => Promise<{ success: boolean; output: unknown; error?: string }>;
-    };
+    const composioAdapter = adapterRegistry.getComposioAdapter();
 
     const res = await composioAdapter.executeWorkspaceTool({
       workspaceId: workspaceAId,
@@ -428,14 +421,7 @@ describe('Feature #2: Real AI Agent Tool Calling via Composio Bridge', () => {
   it('fails closed in executeWorkspaceTool when live account ownership cannot be verified', async () => {
     testMocks.composioConnectedAccountsGet.mockResolvedValueOnce(null);
 
-    const composioAdapter = adapterRegistry.getAdapter('CUSTOM', 'COMPOSIO') as {
-      executeWorkspaceTool: (params: {
-        workspaceId: string;
-        toolName: string;
-        args: Record<string, unknown>;
-        connectionId?: string;
-      }) => Promise<{ success: boolean; output: unknown; error?: string }>;
-    };
+    const composioAdapter = adapterRegistry.getComposioAdapter();
 
     const res = await composioAdapter.executeWorkspaceTool({
       workspaceId: workspaceAId,

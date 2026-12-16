@@ -1,6 +1,7 @@
 # Backend tests
 
-Run `npm run test:unit` without external services. The integration suite requires
+Run `npm run typecheck` to check both application and test code, then
+`npm run test:unit` for service-free regressions. The integration suite requires
 dedicated PostgreSQL (with pgvector) and Redis. Test config refuses to use the
 app's URLs and checks configuration before constructing Prisma or Redis clients.
 
