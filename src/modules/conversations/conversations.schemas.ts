@@ -36,6 +36,10 @@ export const switchConversationModeSchema = z.object({
   mode: z.enum(['AI', 'NORMAL']),
 });
 
+export const copilotSuggestionSchema = z.object({
+  instructions: z.string().trim().min(1).max(500).optional(),
+}).strict();
+
 export type ListConversationsQuery = z.infer<typeof listConversationsQuerySchema>;
 export type UpdateConversationInput = z.infer<typeof updateConversationSchema>;
 export type HandoffConversationInput = z.infer<typeof handoffConversationSchema>;

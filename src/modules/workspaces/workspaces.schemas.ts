@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { businessGuardrailsSchema } from '../../ai/business-guardrails';
 
 export const createWorkspaceSchema = z.object({
   name: z.string().min(2).max(100),
@@ -14,6 +15,7 @@ export const updateWorkspaceSchema = z.object({
   operationMode: z.enum(['AI_MODE', 'NORMAL_MODE']).optional(),
   aiMode: z.enum(['FAST_GROQ', 'SMART_OPENAI']).optional(),
   aiSystemPrompt: z.string().max(8000).nullable().optional(),
+  aiBusinessGuardrails: businessGuardrailsSchema.nullable().optional(),
   aiTemperature: z.number().min(0).max(1).optional(),
   handoffThreshold: z.number().min(0).max(1).optional(),
 });

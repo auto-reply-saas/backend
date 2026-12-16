@@ -141,6 +141,7 @@ model Workspace {
   operationMode    WorkspaceOperationMode @default(AI_MODE)
   aiMode           AiMode                 @default(FAST_GROQ)
   aiSystemPrompt   String?  @db.Text
+  aiBusinessGuardrails Json?
   aiTemperature    Float    @default(0.3)
   handoffThreshold Float    @default(0.7)
   createdAt        DateTime @default(now())

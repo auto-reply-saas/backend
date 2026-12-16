@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-import type { WorkspaceOperationMode } from '@prisma/client';
+import { Prisma, type WorkspaceOperationMode } from '@prisma/client';
 import { prisma } from '../../config/db';
 import { emitToWorkspace } from '../../realtime/dashboard.gateway';
 import { ConflictError, NotFoundError } from '../../utils/errors';
@@ -92,6 +92,7 @@ export class WorkspacesService {
             operationMode: resolvedOperationMode,
             aiMode: input.aiMode,
             aiSystemPrompt: input.aiSystemPrompt,
+            aiBusinessGuardrails: input.aiBusinessGuardrails === null ? Prisma.DbNull : input.aiBusinessGuardrails,
             aiTemperature: input.aiTemperature,
             handoffThreshold: input.handoffThreshold,
           },

@@ -152,7 +152,7 @@ export class OpenAiProvider {
       ...(openAiTools ? { tools: openAiTools, tool_choice: 'auto' } : {}),
       temperature: req.temperature ?? 0.3,
       max_tokens: req.maxTokens ?? 1024,
-    });
+    }, req.signal ? { signal: req.signal, maxRetries: 0 } : undefined);
 
     const choice = completion.choices[0];
     const message = choice?.message;
@@ -229,7 +229,7 @@ export class OpenAiProvider {
     }
   }
 
-  public async createEmbedding(input: string): Promise<number[]> {
+  public async createEmbedding(input: string, signal?: AbortSignal): Promise<number[]> {
     if (!this.isConfigured()) {
       log.debug('OPENAI_API_KEY not set; using local 1536-dim deterministic embedding');
       return generateLocalDeterministicEmbedding(input);
@@ -239,7 +239,7 @@ export class OpenAiProvider {
     const response = await client.embeddings.create({
       model: env.OPENAI_EMBEDDING_MODEL,
       input,
-    });
+    }, signal ? { signal, maxRetries: 0 } : undefined);
     return response.data[0]?.embedding ?? [];
   }
 

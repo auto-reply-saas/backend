@@ -2,16 +2,35 @@ import type { FastifyInstance } from 'fastify';
 import { ValidationError } from '../../utils/errors';
 import { authenticate, requireWorkspaceMember } from '../auth/auth.middleware';
 import {
+  copilotSuggestionSchema,
   handoffConversationSchema,
   listConversationsQuerySchema,
   switchConversationModeSchema,
   updateConversationSchema,
 } from './conversations.schemas';
 import { conversationsService } from './conversations.service';
+import { copilotService } from './copilot.service';
 
 export async function conversationRoutes(fastify: FastifyInstance): Promise<void> {
   fastify.addHook('preHandler', authenticate);
   fastify.addHook('preHandler', requireWorkspaceMember);
+
+  fastify.post<{ Params: { workspaceId: string; conversationId: string } }>(
+    '/:workspaceId/conversations/:conversationId/copilot/suggestion',
+    { bodyLimit: 4096 },
+    async (request, reply) => {
+      reply.header('Cache-Control', 'no-store');
+      const parsed = copilotSuggestionSchema.safeParse(request.body === undefined ? {} : request.body);
+      if (!parsed.success) throw new ValidationError('Invalid Copilot request', parsed.error.flatten());
+      const result = await copilotService.suggest({
+        workspaceId: request.workspaceMember!.workspaceId,
+        userId: request.workspaceMember!.userId,
+        conversationId: request.params.conversationId,
+        instructions: parsed.data.instructions,
+      });
+      return reply.send(result);
+    },
+  );
 
   fastify.get('/:workspaceId/conversations', async (request, reply) => {
     const parsed = listConversationsQuerySchema.safeParse(request.query);

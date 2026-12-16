@@ -31,6 +31,7 @@ export interface AiCompletionRequest {
   tools?: AiToolDefinition[];
   temperature?: number;
   maxTokens?: number;
+  signal?: AbortSignal;
   model?: string;
 }
 
@@ -124,7 +125,7 @@ export class GroqProvider {
       ...(groqTools ? { tools: groqTools, tool_choice: 'auto' } : {}),
       temperature: req.temperature ?? 0.3,
       max_tokens: req.maxTokens ?? 1024,
-    });
+    }, req.signal ? { signal: req.signal, maxRetries: 0 } : undefined);
 
     const choice = completion.choices[0];
     const message = choice?.message;

@@ -167,8 +167,11 @@ export class RagService {
     workspaceId: string,
     query: string,
     topK = 5,
+    signal?: AbortSignal,
   ): Promise<RetrievedChunk[]> {
-    const queryEmbedding = await aiRouter.embedText(query);
+    signal?.throwIfAborted();
+    const queryEmbedding = await aiRouter.embedText(query, signal);
+    signal?.throwIfAborted();
     if (queryEmbedding.length === 0) {
       return [];
     }
@@ -193,6 +196,7 @@ export class RagService {
       FROM "KnowledgeBaseChunk" c
       INNER JOIN "KnowledgeBaseDocument" d ON d."id" = c."documentId"
       WHERE c."workspaceId" = ${workspaceId}
+        AND d."workspaceId" = ${workspaceId}
         AND d."status" = 'READY'
         AND c."embedding" IS NOT NULL
       ORDER BY c."embedding" <=> ${vectorLiteral}::vector ASC

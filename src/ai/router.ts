@@ -18,6 +18,7 @@ export interface RoutedCompletionOptions extends AiCompletionRequest {
 
 export class AiRouter {
   public async complete(options: RoutedCompletionOptions): Promise<AiCompletionResponse> {
+    options.signal?.throwIfAborted();
     const openAiReady = openAiProvider.isConfigured();
     const shouldUseOpenAiDirectly =
       openAiReady &&
@@ -28,6 +29,7 @@ export class AiRouter {
         messages: options.messages,
         tools: options.tools,
         temperature: options.temperature,
+        signal: options.signal,
         maxTokens: options.maxTokens,
       });
     }
@@ -41,18 +43,20 @@ export class AiRouter {
         messages: options.messages,
         tools: options.tools,
         temperature: options.temperature,
+        signal: options.signal,
         maxTokens: options.maxTokens,
       });
     } catch (err) {
-      if (openAiReady && isRetryableGroqError(err)) {
+      if (openAiReady && !options.signal?.aborted && isRetryableGroqError(err)) {
         log.warn(
-          { err: err instanceof Error ? err.message : err },
+          options.signal ? {} : { err: err instanceof Error ? err.message : err },
           'Groq encountered rate limit or 5xx error; falling back to OpenAI seamlessly',
         );
         return openAiProvider.completeChat({
           messages: options.messages,
           tools: options.tools,
           temperature: options.temperature,
+          signal: options.signal,
           maxTokens: options.maxTokens,
         });
       }
@@ -102,8 +106,8 @@ export class AiRouter {
     return groqProvider.transcribeAudioBuffer(buffer, filename);
   }
 
-  public async embedText(text: string): Promise<number[]> {
-    return openAiProvider.createEmbedding(text);
+  public async embedText(text: string, signal?: AbortSignal): Promise<number[]> {
+    return openAiProvider.createEmbedding(text, signal);
   }
 
   public async embedTextsBatch(texts: string[]): Promise<number[][]> {
