@@ -77,6 +77,15 @@ enum DeliveryStatus {
   UNCERTAIN
 }
 
+enum AiReplyGenerationStatus {
+  PROCESSING
+  EFFECTS_STARTED
+  REPLY_CREATED
+  SKIPPED
+  EFFECTS_UNCERTAIN
+  FAILED
+}
+
 enum TicketPriority {
   LOW
   MEDIUM
@@ -253,6 +262,7 @@ model Message {
   externalMessageId String?
   deliveryStatus    DeliveryStatus     @default(PENDING)
   aiModelUsed       String?
+  aiReplyToMessageId String?            @unique
   metadata          Json               @default("{}")
   createdAt         DateTime           @default(now())
 
@@ -267,12 +277,31 @@ model Message {
   workspace    Workspace    @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
   conversation Conversation @relation(fields: [conversationId], references: [id], onDelete: Cascade)
 
+  aiReplyToMessage Message? @relation("AutomatedAiReply", fields: [aiReplyToMessageId], references: [id], onDelete: SetNull)
+  automatedAiReply Message? @relation("AutomatedAiReply")
+  aiReplyGeneration AiReplyGeneration?
+
   @@unique([workspaceId, externalMessageId])
   @@index([workspaceId])
   @@index([workspaceId, conversationId, createdAt])
   @@index([externalMessageId])
   @@index([deliveryStatus, outboundNextAttemptAt, id], map: "Message_outbound_due_idx")
   @@index([deliveryStatus, outboundClaimExpiresAt, id], map: "Message_outbound_claim_idx")
+}
+
+model AiReplyGeneration {
+  triggerMessageId String                  @id
+  workspaceId      String
+  conversationId   String
+  status           AiReplyGenerationStatus @default(PROCESSING)
+  claimId          String
+  leaseExpiresAt   DateTime?
+  attemptCount     Int                     @default(1)
+  createdAt        DateTime                @default(now())
+  updatedAt        DateTime                @updatedAt
+  triggerMessage   Message                 @relation(fields: [triggerMessageId], references: [id], onDelete: Cascade)
+
+  @@index([status, leaseExpiresAt, triggerMessageId], map: "AiReplyGeneration_recovery_idx")
 }
 
 model Ticket {

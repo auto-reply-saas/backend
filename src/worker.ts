@@ -1,6 +1,7 @@
 import { connectDatabase, disconnectDatabase } from './config/db';
 import { disconnectRedis } from './config/redis';
 import { logger } from './utils/logger';
+import { startAiReplyRecovery } from './workers/ai-reply.recovery';
 import { createAiReplyWorker } from './workers/ai-reply.worker';
 import { createInboundWorker } from './workers/inbound.worker';
 import { createKbIngestWorker } from './workers/kb-ingest.worker';
@@ -18,6 +19,7 @@ async function bootstrapWorkers(): Promise<void> {
   const kbIngestWorker = createKbIngestWorker();
   const leadExtractWorker = createLeadExtractWorker();
   const stopOutboundRecovery = startOutboundRecovery();
+  const stopAiReplyRecovery = startAiReplyRecovery();
 
   const workers = [
     inboundWorker,
@@ -36,7 +38,7 @@ async function bootstrapWorkers(): Promise<void> {
     if (shuttingDown) return;
     shuttingDown = true;
     logger.info({ signal }, 'Shutting down BullMQ workers gracefully');
-    await stopOutboundRecovery();
+    await Promise.allSettled([stopOutboundRecovery(), stopAiReplyRecovery()]);
     await Promise.allSettled(workers.map((w) => w.close()));
     await drainLateOutboundReceipts();
     await closeQueues();

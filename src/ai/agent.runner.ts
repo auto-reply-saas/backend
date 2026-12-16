@@ -1,20 +1,26 @@
-import type { Prisma, TicketPriority } from '@prisma/client';
+import type { Message, Prisma, TicketPriority, Workspace } from '@prisma/client';
 import { adapterRegistry } from '../adapters/registry';
 import { prisma } from '../config/db';
 import {
   getEffectiveConversationMode,
   isConversationAiActive,
+  type WorkspaceModeFields,
 } from '../modules/conversations/conversation-mode';
 import { conversationsService } from '../modules/conversations/conversations.service';
 import { ticketsService } from '../modules/tickets/tickets.service';
 import { emitToConversation, emitToWorkspace } from '../realtime/dashboard.gateway';
 import { createLogger } from '../utils/logger';
-import { announceCommittedOutbound, publishOutboundMessage } from '../workers/outbound-publication';
+import { announceCommittedOutbound, publishOutboundMessage, withOutboundDeadline } from '../workers/outbound-publication';
 import type { AiChatMessage, AiToolDefinition } from './providers/groq.provider';
+import {
+  claimAiReply, checkpointAiReply, failAiReply, GenerationClaimLost, ownerWhere, skipAiReply,
+  startAiClaimHeartbeat, type GenerationClaim,
+} from './ai-reply-generation';
 import { ragService } from './rag.service';
 import { aiRouter } from './router';
 
 const log = createLogger({ module: 'agent-runner' });
+const GENERATION_DEADLINE_MS = 180_000;
 
 export interface ExecutedActionRecord {
   provider: 'COMPOSIO' | 'SYSTEM';
@@ -63,6 +69,9 @@ const SYSTEM_TOOLS: AiToolDefinition[] = [
   },
 ];
 
+type AgentConversation = Prisma.ConversationGetPayload<{ include: { channel: true; contact: true } }>;
+class GenerationModeChanged extends Error {}
+
 export class AgentRunner {
   public async runForInboundMessage(params: {
     workspaceId: string;
@@ -76,27 +85,71 @@ export class AgentRunner {
         include: { channel: true, contact: true },
       }),
       prisma.message.findFirst({
-        where: { id: params.triggerMessageId, workspaceId: params.workspaceId },
+        where: {
+          id: params.triggerMessageId, workspaceId: params.workspaceId,
+          conversationId: params.conversationId, senderType: 'CUSTOMER',
+        },
       }),
     ]);
 
-    if (!workspace || !conversation || !triggerMessage) {
+    if (!workspace || !conversation || !triggerMessage || conversation.channel.workspaceId !== params.workspaceId ||
+        conversation.contact.workspaceId !== params.workspaceId) {
       log.warn(params, 'Skipping AI reply: missing workspace, conversation, or message');
       return;
     }
 
-    if (!isConversationAiActive(workspace, conversation)) {
-      log.debug(
-        {
-          conversationId: conversation.id,
-          operationMode: workspace.operationMode,
-          modeOverride: conversation.modeOverride,
-          aiPaused: conversation.aiPaused,
-        },
-        'Skipping AI reply because effective mode is NORMAL',
-      );
+    const existing = await prisma.message.findFirst({
+      where: { aiReplyToMessageId: triggerMessage.id, workspaceId: workspace.id, conversationId: conversation.id, senderType: 'AI' },
+    });
+    if (existing) {
+      if (existing.deliveryStatus === 'PENDING' &&
+          (!existing.outboundNextAttemptAt || existing.outboundNextAttemptAt <= new Date())) {
+        await publishOutboundMessage('dispatch-ai-message', {
+          workspaceId: workspace.id, conversationId: conversation.id, messageId: existing.id,
+        }, existing.outboundAttemptCount, true);
+      }
       return;
     }
+
+    const claim = await claimAiReply(params);
+    if (!claim) return;
+    const stopHeartbeat = startAiClaimHeartbeat(claim);
+    try {
+      if (conversation.channel.isActive && isConversationAiActive(workspace, conversation)) {
+        await withOutboundDeadline(() => this.generateReply(workspace, conversation, triggerMessage, claim),
+          GENERATION_DEADLINE_MS, new Error('AI generation deadline exceeded'));
+      }
+      await stopHeartbeat();
+      await skipAiReply(claim);
+    } catch (err) {
+      await stopHeartbeat();
+      if (err instanceof GenerationClaimLost) return;
+      if (err instanceof GenerationModeChanged) {
+        await skipAiReply(claim);
+        return;
+      }
+      if (!(await failAiReply(claim))) throw err;
+    } finally {
+      await stopHeartbeat();
+    }
+  }
+
+  private async beginEffect(claim: GenerationClaim): Promise<WorkspaceModeFields> {
+    const conversation = await prisma.conversation.findFirst({
+      where: { id: claim.conversationId, workspaceId: claim.workspaceId },
+      select: { aiPaused: true, modeOverride: true, channel: { select: { isActive: true } },
+        workspace: { select: { operationMode: true, aiEnabled: true } } },
+    });
+    if (!conversation?.channel.isActive || !isConversationAiActive(conversation.workspace, conversation)) throw new GenerationModeChanged();
+    // The durable marker is written before any possibly mutating tool call.
+    await checkpointAiReply(claim, true);
+    return conversation.workspace;
+  }
+
+  private async generateReply(
+    workspace: Workspace, conversation: AgentConversation, triggerMessage: Message, claim: GenerationClaim,
+  ): Promise<void> {
+    await checkpointAiReply(claim);
 
     const recentMessages = await prisma.message.findMany({
       where: {
@@ -127,23 +180,7 @@ export class AgentRunner {
       classification.requiresHumanHandoff ||
       classification.confidence < workspace.handoffThreshold
     ) {
-      const [latestWs, latestConv] = await Promise.all([
-        prisma.workspace.findUnique({
-          where: { id: workspace.id },
-          select: { operationMode: true, aiEnabled: true },
-        }),
-        prisma.conversation.findFirst({
-          where: { id: conversation.id, workspaceId: workspace.id },
-          select: { modeOverride: true, aiPaused: true },
-        }),
-      ]);
-      if (!latestWs || !latestConv || !isConversationAiActive(latestWs, latestConv)) {
-        log.warn(
-          { workspaceId: workspace.id, conversationId: conversation.id },
-          'Aborted AI triage handoff: switched to NORMAL_MODE during classification',
-        );
-        return;
-      }
+      const handoffAuthorization = await this.beginEffect(claim);
 
       const reason =
         classification.reason ??
@@ -153,6 +190,7 @@ export class AgentRunner {
         reason,
       });
 
+      await checkpointAiReply(claim, true);
       const ticket = await ticketsService.create(
         workspace.id,
         {
@@ -173,6 +211,8 @@ export class AgentRunner {
         body: ackBody,
         modelUsed: 'triage-handoff',
         keepHumanRequired: true,
+        claim,
+        handoffAuthorization,
         executedActions: [
           {
             provider: 'SYSTEM',
@@ -240,10 +280,14 @@ export class AgentRunner {
     let replyText = '';
     let modelUsed = '';
     let escalatedToHuman = false;
+    let handoffAuthorization: WorkspaceModeFields | undefined;
+    let externalToolUncertain = false;
+    const observedTools = new Map<string, Record<string, unknown>>();
     const executedActions: ExecutedActionRecord[] = [];
     const MAX_TOOL_ROUNDS = 3;
 
     for (let step = 0; step < MAX_TOOL_ROUNDS; step += 1) {
+      await checkpointAiReply(claim);
       const response = await aiRouter.complete({
         aiMode: workspace.aiMode,
         requiresComplexTools: step > 0,
@@ -268,7 +312,10 @@ export class AgentRunner {
       for (const toolCall of response.toolCalls) {
         let parsedArgs: Record<string, unknown> = {};
         try {
-          parsedArgs = JSON.parse(toolCall.arguments) as Record<string, unknown>;
+          const candidate: unknown = JSON.parse(toolCall.arguments);
+          if (candidate && typeof candidate === 'object' && !Array.isArray(candidate)) {
+            parsedArgs = candidate as Record<string, unknown>;
+          }
         } catch {
           parsedArgs = {};
         }
@@ -286,6 +333,7 @@ export class AgentRunner {
               ? parsedArgs.handoffMessage
               : 'Let me transfer you to a human specialist who can help right away.';
 
+          handoffAuthorization = await this.beginEffect(claim);
           await conversationsService.handoffToHuman(workspace.id, conversation.id, {
             reason,
           });
@@ -318,6 +366,7 @@ export class AgentRunner {
               ? rawPriority
               : 'MEDIUM';
 
+          await this.beginEffect(claim);
           const ticket = await ticketsService.create(
             workspace.id,
             {
@@ -338,22 +387,28 @@ export class AgentRunner {
             executedAt,
           });
         } else {
-          const execRes = await composioAdapter.executeWorkspaceTool({
-            workspaceId: workspace.id,
-            toolName: toolCall.name,
-            args: parsedArgs,
-          });
-
-          toolResultPayload = execRes as unknown as Record<string, unknown>;
-          executedActions.push({
-            provider: 'COMPOSIO',
-            toolName: toolCall.name,
-            status: execRes.success ? 'SUCCESS' : 'FAILED',
-            summary: execRes.success
-              ? `Executed ${toolCall.name}`
-              : execRes.error ?? `Failed executing ${toolCall.name}`,
-            executedAt,
-          });
+          const signature = toolCall.name + ':' + JSON.stringify(parsedArgs, (_, value: unknown) =>
+            value && typeof value === 'object' && !Array.isArray(value)
+              ? Object.fromEntries(Object.entries(value).sort(([a], [b]) => a.localeCompare(b))) : value);
+          const prior = observedTools.get(signature);
+          if (prior) {
+            toolResultPayload = prior;
+          } else if (externalToolUncertain) {
+            toolResultPayload = { success: false, error: 'Earlier action not confirmed; do not repeat it.' };
+          } else {
+            await this.beginEffect(claim);
+            const execRes = await composioAdapter.executeWorkspaceTool({
+              workspaceId: workspace.id, toolName: toolCall.name, args: parsedArgs,
+            });
+            toolResultPayload = execRes as unknown as Record<string, unknown>;
+            observedTools.set(signature, toolResultPayload);
+            if (!execRes.success) externalToolUncertain = true;
+            executedActions.push({
+              provider: 'COMPOSIO', toolName: toolCall.name, status: execRes.success ? 'SUCCESS' : 'FAILED',
+              summary: execRes.success ? 'Executed ' + toolCall.name : execRes.error ?? 'Tool result not confirmed',
+              executedAt,
+            });
+          }
         }
 
         chatMessages.push({
@@ -361,6 +416,7 @@ export class AgentRunner {
           toolCallId: toolCall.id,
           content: JSON.stringify(toolResultPayload),
         });
+        if (escalatedToHuman) break;
       }
 
       if (escalatedToHuman) {
@@ -370,6 +426,7 @@ export class AgentRunner {
 
     // If all tool rounds produced tool calls without a final text message, ask LLM to summarize
     if (!replyText && !escalatedToHuman) {
+      await checkpointAiReply(claim);
       const finalResponse = await aiRouter.complete({
         aiMode: workspace.aiMode,
         requiresComplexTools: false,
@@ -391,6 +448,8 @@ export class AgentRunner {
       body: replyText,
       modelUsed: modelUsed || 'ai-router',
       keepHumanRequired: escalatedToHuman,
+      claim,
+      handoffAuthorization,
       executedActions,
     });
   }
@@ -401,67 +460,66 @@ export class AgentRunner {
     body: string;
     modelUsed: string;
     keepHumanRequired: boolean;
+    claim: GenerationClaim;
+    handoffAuthorization?: WorkspaceModeFields;
     executedActions?: ExecutedActionRecord[];
   }): Promise<void> {
-    // Race-condition safety guard: verify mode right before saving/sending AI reply
-    if (!params.keepHumanRequired) {
-      const [latestWorkspace, latestConversation] = await Promise.all([
-        prisma.workspace.findUnique({
-          where: { id: params.workspaceId },
-          select: { operationMode: true, aiEnabled: true },
-        }),
-        prisma.conversation.findFirst({
-          where: { id: params.conversationId, workspaceId: params.workspaceId },
-          select: { modeOverride: true, aiPaused: true },
-        }),
-      ]);
+    const metadata: Prisma.InputJsonValue = {
+      ...(params.executedActions?.length
+        ? { executedActions: params.executedActions as unknown as Prisma.InputJsonValue } : {}),
+      ...(params.handoffAuthorization ? { aiHandoffAck: {
+        operationMode: params.handoffAuthorization.operationMode,
+        aiEnabled: params.handoffAuthorization.aiEnabled,
+      } } : {}),
+    };
 
-      if (
-        !latestWorkspace ||
-        !latestConversation ||
-        !isConversationAiActive(latestWorkspace, latestConversation)
-      ) {
-        log.warn(
-          {
-            workspaceId: params.workspaceId,
-            conversationId: params.conversationId,
-          },
-          'Aborted AI reply before outbound enqueue: workspace or conversation switched to NORMAL_MODE during generation',
-        );
-        return;
-      }
-    }
-
-    const metadata: Prisma.InputJsonValue =
-      params.executedActions && params.executedActions.length > 0
-        ? ({ executedActions: params.executedActions } as unknown as Prisma.InputJsonValue)
-        : {};
-
+    // Lock and fence the claim and commit its single reply in one short DB transaction.
+    // No model or external tool calls are made inside it.
     const now = new Date();
-    const [message, conversation] = await prisma.$transaction([
-      prisma.message.create({
-        data: {
-          workspaceId: params.workspaceId,
-          conversationId: params.conversationId,
-          senderType: 'AI',
-          contentType: 'TEXT',
-          body: params.body,
-          aiModelUsed: params.modelUsed,
-          deliveryStatus: 'PENDING',
-          metadata,
-          createdAt: now,
+    const result = await prisma.$transaction(async (tx) => {
+      const snapshot = await tx.conversation.findFirst({
+        where: { id: params.conversationId, workspaceId: params.workspaceId },
+        select: { status: true, aiPaused: true, modeOverride: true,
+          workspace: { select: { operationMode: true, aiEnabled: true } } },
+      });
+      if (!snapshot) return null;
+      if (params.keepHumanRequired) {
+        if (!params.handoffAuthorization || snapshot.status !== 'HUMAN_REQUIRED' ||
+            !snapshot.aiPaused || snapshot.modeOverride !== 'FORCE_NORMAL' ||
+            snapshot.workspace.operationMode !== params.handoffAuthorization.operationMode ||
+            snapshot.workspace.aiEnabled !== params.handoffAuthorization.aiEnabled) return null;
+      } else if (!isConversationAiActive(snapshot.workspace, snapshot)) return null;
+
+      const owner = await tx.aiReplyGeneration.updateMany({
+        where: ownerWhere(params.claim, new Date()),
+        data: { status: 'REPLY_CREATED', leaseExpiresAt: null },
+      });
+      if (!owner.count) throw new GenerationClaimLost();
+
+      const updated = await tx.conversation.updateMany({
+        where: {
+          id: params.conversationId, workspaceId: params.workspaceId,
+          status: snapshot.status, aiPaused: snapshot.aiPaused, modeOverride: snapshot.modeOverride,
+          workspace: { is: snapshot.workspace },
         },
-      }),
-      prisma.conversation.update({
-        where: { id: params.conversationId },
         data: {
           status: params.keepHumanRequired ? 'HUMAN_REQUIRED' : 'AI_HANDLED',
-          lastMessageAt: now,
-          lastMessagePreview: params.body.slice(0, 200),
+          lastMessageAt: now, lastMessagePreview: params.body.slice(0, 200),
         },
-      }),
-    ]);
-    const result = { message, conversation };
+      });
+      if (!updated.count) throw new GenerationModeChanged();
+      const message = await tx.message.create({
+        data: {
+          workspaceId: params.workspaceId, conversationId: params.conversationId,
+          senderType: 'AI', contentType: 'TEXT', body: params.body, aiModelUsed: params.modelUsed,
+          deliveryStatus: 'PENDING', metadata, createdAt: now, aiReplyToMessageId: params.claim.triggerMessageId,
+        },
+      });
+      const conversation = await tx.conversation.findUniqueOrThrow({ where: { id: params.conversationId } });
+      return { message, conversation };
+    });
+    if (!result) return;
+    const { message } = result;
 
     await publishOutboundMessage('dispatch-ai-message', {
       workspaceId: params.workspaceId,

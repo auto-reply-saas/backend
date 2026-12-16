@@ -201,6 +201,14 @@ describe('Feature #2: Real AI Agent Tool Calling via Composio Bridge', () => {
       triggerMessageId: inboundMsg.id,
     });
 
+    // Replaying the same customer message must not execute that tool again.
+    await agentRunner.runForInboundMessage({
+      workspaceId: workspaceAId,
+      conversationId: conversationAId,
+      triggerMessageId: inboundMsg.id,
+    });
+    expect(testMocks.composioToolsExecute).toHaveBeenCalledTimes(1);
+
     expect(testMocks.composioToolsGetRaw).toHaveBeenCalledWith({
       toolkits: ['googlecalendar'],
       limit: 20,

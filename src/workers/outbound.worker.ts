@@ -6,7 +6,7 @@ import { OutboundProviderError } from '../adapters/types';
 import { prisma } from '../config/db';
 import { createRedisConnection, redis } from '../config/redis';
 import { channelsService } from '../modules/channels/channels.service';
-import { isConversationAiActive } from '../modules/conversations/conversation-mode';
+import { hasLinkedAiHandoffAck, isAiOutboundAllowed } from '../ai/ai-handoff-ack';
 import { emitToConversation } from '../realtime/dashboard.gateway';
 import { createLogger } from '../utils/logger';
 import { withOutboundDeadline } from './outbound-publication';
@@ -264,7 +264,7 @@ export async function processOutboundJob(
   const { conversation } = current;
   const { channel, contact, workspace } = conversation;
   const modeMatch = current.senderType === 'AI' ? {
-    aiPaused: conversation.aiPaused, modeOverride: conversation.modeOverride,
+    aiPaused: conversation.aiPaused, modeOverride: conversation.modeOverride, status: conversation.status,
     workspace: { is: { id: workspace.id, aiEnabled: workspace.aiEnabled, operationMode: workspace.operationMode } },
   } : {};
   const channelMatch = (isActive: boolean): Prisma.MessageWhereInput => ({
@@ -279,12 +279,13 @@ export async function processOutboundJob(
     }, { conversation: { is: { channelId: channel.id, channel: { is: { isActive: false } } } } });
     return;
   }
-  if (current.senderType === 'AI' && !isConversationAiActive(workspace, conversation)) {
+  if (current.senderType === 'AI' && !isAiOutboundAllowed(current, workspace, conversation)) {
+    const reason = hasLinkedAiHandoffAck(current) ? 'HANDOFF_CONTEXT_CHANGED' : 'NORMAL_MODE_ACTIVE';
     const metadata = current.metadata && typeof current.metadata === 'object' && !Array.isArray(current.metadata)
       ? current.metadata : {};
     await changeUnsubmitted(data, claimId, {
-      deliveryStatus: 'CANCELLED', outboundFailureCode: 'NORMAL_MODE_ACTIVE',
-      metadata: { ...metadata, cancelledReason: 'NORMAL_MODE_ACTIVE', cancelledAt: new Date().toISOString() },
+      deliveryStatus: 'CANCELLED', outboundFailureCode: reason,
+      metadata: { ...metadata, cancelledReason: reason, cancelledAt: new Date().toISOString() },
     }, channelMatch(true));
     return;
   }
