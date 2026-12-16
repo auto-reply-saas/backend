@@ -1,9 +1,13 @@
 import crypto from 'node:crypto';
 import type { FastifyInstance } from 'fastify';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import { adapterRegistry } from '../src/adapters/registry';
 import { prisma } from '../src/config/db';
 import { env } from '../src/config/env';
+import { redis } from '../src/config/redis';
 import { decryptJson } from '../src/utils/crypto';
+import { processInboundJob } from '../src/workers/inbound.worker';
+import { processOutboundJob } from '../src/workers/outbound.worker';
 import { inboundQueue } from '../src/workers/queues';
 import {
   cleanupTestUsers,
@@ -239,6 +243,125 @@ describe('Channels & Webhooks', () => {
     } finally {
       (env as { WHATSAPP_WEBHOOK_VERIFY_TOKEN: string }).WHATSAPP_WEBHOOK_VERIFY_TOKEN = prevVerify;
       (env as { META_APP_SECRET: string }).META_APP_SECRET = prevSecret;
+    }
+  });
+
+  it('rejects Composio webhooks fail-closed when COMPOSIO_WEBHOOK_SECRET is missing', async () => {
+    const prevSecret = env.COMPOSIO_WEBHOOK_SECRET;
+    (env as { COMPOSIO_WEBHOOK_SECRET: string }).COMPOSIO_WEBHOOK_SECRET = '';
+
+    try {
+      const res = await app.inject({
+        method: 'POST',
+        url: '/webhooks/composio',
+        headers: { 'content-type': 'application/json' },
+        payload: JSON.stringify({ type: 'WHATSAPP_NEW_MESSAGE', data: { text: 'test' } }),
+      });
+      expect(res.statusCode).toBe(401);
+    } finally {
+      (env as { COMPOSIO_WEBHOOK_SECRET: string }).COMPOSIO_WEBHOOK_SECRET = prevSecret;
+    }
+  });
+
+  it('does not route inbound messages to another workspace when externalAccountId does not match', async () => {
+    const beforeCount = await prisma.message.count({ where: { workspaceId } });
+
+    await processInboundJob({
+      data: {
+        channelType: 'WHATSAPP',
+        provider: 'COMPOSIO',
+        externalAccountId: `unknown_external_account_${suffix}`,
+        rawPayload: {
+          type: 'WHATSAPP_NEW_MESSAGE',
+          data: {
+            from: '+15559998888',
+            text: 'Cross-tenant leak attempt',
+          },
+        },
+        receivedAt: new Date().toISOString(),
+      },
+    });
+
+    const afterCount = await prisma.message.count({ where: { workspaceId } });
+    expect(afterCount).toBe(beforeCount);
+  });
+
+  it('prevents duplicate outbound sends via durable DB + Redis idempotency guard', async () => {
+    const channel = await prisma.channel.findFirstOrThrow({
+      where: { workspaceId, type: 'WHATSAPP', provider: 'COMPOSIO' },
+    });
+    const contact = await prisma.contact.create({
+      data: {
+        workspaceId,
+        channelType: 'WHATSAPP',
+        externalId: `idem_contact_${suffix}`,
+        name: 'Idempotency User',
+      },
+    });
+    const conversation = await prisma.conversation.create({
+      data: {
+        workspaceId,
+        channelId: channel.id,
+        contactId: contact.id,
+        status: 'HUMAN_REQUIRED',
+        aiPaused: true,
+      },
+    });
+    const outboundMsg = await prisma.message.create({
+      data: {
+        workspaceId,
+        conversationId: conversation.id,
+        senderType: 'AGENT',
+        contentType: 'TEXT',
+        body: 'Idempotent reply',
+        deliveryStatus: 'PENDING',
+      },
+    });
+
+    const adapter = adapterRegistry.getAdapter('WHATSAPP', 'COMPOSIO');
+    const sendSpy = vi.spyOn(adapter, 'sendMessage').mockResolvedValue({
+      delivered: true,
+      externalMessageId: `ext_idem_${suffix}`,
+    });
+
+    try {
+      // Simulate prior attempt succeeded at provider and cached in Redis, while DB stayed PENDING
+      await redis.set(
+        `outbound:sent:${outboundMsg.id}`,
+        JSON.stringify({ delivered: true, externalMessageId: `ext_idem_${suffix}` }),
+        'EX',
+        60,
+      );
+
+      await processOutboundJob({
+        data: {
+          workspaceId,
+          conversationId: conversation.id,
+          messageId: outboundMsg.id,
+        },
+      });
+
+      // Provider sendMessage must NOT be called again
+      expect(sendSpy).not.toHaveBeenCalled();
+
+      const synced = await prisma.message.findUniqueOrThrow({
+        where: { id: outboundMsg.id },
+      });
+      expect(synced.deliveryStatus).toBe('SENT');
+      expect(synced.externalMessageId).toBe(`ext_idem_${suffix}`);
+
+      // Second retry when DB is already SENT also skips sendMessage
+      await processOutboundJob({
+        data: {
+          workspaceId,
+          conversationId: conversation.id,
+          messageId: outboundMsg.id,
+        },
+      });
+      expect(sendSpy).not.toHaveBeenCalled();
+    } finally {
+      sendSpy.mockRestore();
+      await redis.del(`outbound:sent:${outboundMsg.id}`);
     }
   });
 });

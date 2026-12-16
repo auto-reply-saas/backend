@@ -255,6 +255,7 @@ model Message {
   workspace    Workspace    @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
   conversation Conversation @relation(fields: [conversationId], references: [id], onDelete: Cascade)
 
+  @@unique([workspaceId, externalMessageId])
   @@index([workspaceId])
   @@index([workspaceId, conversationId, createdAt])
   @@index([externalMessageId])

@@ -1,4 +1,4 @@
-import type { Channel } from '@prisma/client';
+import { Prisma, type Channel } from '@prisma/client';
 import { Worker, type Job } from 'bullmq';
 import { adapterRegistry } from '../adapters/registry';
 import { aiRouter } from '../ai/router';
@@ -32,25 +32,32 @@ async function resolveTargetChannel(data: InboundJobData): Promise<Channel | nul
   }
 
   if (data.externalAccountId) {
-    const exact = await prisma.channel.findFirst({
+    return prisma.channel.findFirst({
       where: {
         type: data.channelType,
         provider: data.provider,
+        ...(data.workspaceId ? { workspaceId: data.workspaceId } : {}),
         externalAccountId: data.externalAccountId,
         isActive: true,
       },
     });
-    if (exact) return exact;
   }
 
-  return prisma.channel.findFirst({
-    where: {
-      type: data.channelType,
-      provider: data.provider,
-      isActive: true,
-    },
-    orderBy: { createdAt: 'asc' },
-  });
+  // Only allow account-less fallback when explicitly scoped to a workspaceId
+  // (e.g., workspace-specific webhook endpoint). Never route across tenants.
+  if (data.workspaceId) {
+    return prisma.channel.findFirst({
+      where: {
+        workspaceId: data.workspaceId,
+        type: data.channelType,
+        provider: data.provider,
+        isActive: true,
+      },
+      orderBy: { createdAt: 'asc' },
+    });
+  }
+
+  return null;
 }
 
 export async function processInboundJob(job: Pick<Job<InboundJobData>, 'data'>): Promise<void> {
@@ -163,26 +170,41 @@ export async function processInboundJob(job: Pick<Job<InboundJobData>, 'data'>):
       preview: previewText,
     });
 
-    const message = await prisma.message.create({
-      data: {
-        workspaceId: channel.workspaceId,
-        conversationId: conversation.id,
-        senderType: 'CUSTOMER',
-        contentType: inbound.contentType,
-        body: inbound.text,
-        mediaUrl: persistedMediaUrl,
-        mediaPublicId: persistedMediaPublicId,
-        mediaMimeType: persistedMediaMime,
-        transcript,
-        externalMessageId: inbound.externalMessageId,
-        deliveryStatus: 'DELIVERED',
-        metadata: {
-          channelType: channel.type,
-          provider: channel.provider,
+    let message;
+    try {
+      message = await prisma.message.create({
+        data: {
+          workspaceId: channel.workspaceId,
+          conversationId: conversation.id,
+          senderType: 'CUSTOMER',
+          contentType: inbound.contentType,
+          body: inbound.text,
+          mediaUrl: persistedMediaUrl,
+          mediaPublicId: persistedMediaPublicId,
+          mediaMimeType: persistedMediaMime,
+          transcript,
+          externalMessageId: inbound.externalMessageId,
+          deliveryStatus: 'DELIVERED',
+          metadata: {
+            channelType: channel.type,
+            provider: channel.provider,
+          },
+          createdAt: inbound.timestamp,
         },
-        createdAt: inbound.timestamp,
-      },
-    });
+      });
+    } catch (err) {
+      if (
+        err instanceof Prisma.PrismaClientKnownRequestError &&
+        err.code === 'P2002'
+      ) {
+        log.debug(
+          { workspaceId: channel.workspaceId, externalMessageId: inbound.externalMessageId },
+          'Concurrent duplicate inbound message skipped via unique constraint',
+        );
+        continue;
+      }
+      throw err;
+    }
 
     await Promise.all([
       emitToWorkspace(channel.workspaceId, 'conversation:updated', { conversation }),

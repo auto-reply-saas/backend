@@ -303,7 +303,11 @@ export class ComposioAdapter implements ChannelAdapter {
       env.COMPOSIO_WEBHOOK_SECRET;
 
     if (!secret) {
-      return { valid: true };
+      log.warn('Composio webhook secret is not configured; rejecting webhook');
+      return {
+        valid: false,
+        reason: 'Composio webhook secret is not configured',
+      };
     }
 
     const signature = getHeader(input.headers, 'webhook-signature');
