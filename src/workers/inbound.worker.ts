@@ -13,6 +13,7 @@ import { cloudinaryService } from '../storage/cloudinary.service';
 import { createLogger } from '../utils/logger';
 import {
   aiReplyQueue,
+  BULLMQ_PREFIX,
   leadExtractQueue,
   QUEUE_NAMES,
   type InboundJobData,
@@ -275,6 +276,7 @@ export function createInboundWorker(): Worker<InboundJobData> {
   const connection = createRedisConnection('worker-inbound');
   const worker = new Worker<InboundJobData>(QUEUE_NAMES.INBOUND, processInboundJob, {
     connection,
+    prefix: BULLMQ_PREFIX,
     concurrency: 10,
   });
 

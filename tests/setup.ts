@@ -15,6 +15,7 @@ const mocks = vi.hoisted(() => {
   const composioTriggersListActive = vi.fn();
   const composioTriggersCreate = vi.fn();
   const composioTriggersEnable = vi.fn();
+  const composioTriggersDisable = vi.fn();
   const composioConnectedAccountsGet = vi.fn();
   const composioConnectedAccountsList = vi.fn();
 
@@ -32,6 +33,7 @@ const mocks = vi.hoisted(() => {
     composioTriggersListActive,
     composioTriggersCreate,
     composioTriggersEnable,
+    composioTriggersDisable,
     composioConnectedAccountsGet,
     composioConnectedAccountsList,
   };
@@ -96,6 +98,7 @@ vi.mock('@composio/core', () => {
       listActive: mocks.composioTriggersListActive,
       create: mocks.composioTriggersCreate,
       enable: mocks.composioTriggersEnable,
+      disable: mocks.composioTriggersDisable,
     };
     public connectedAccounts = {
       get: mocks.composioConnectedAccountsGet,
@@ -187,6 +190,7 @@ export function resetDefaultMocks(): void {
   mocks.composioTriggersListActive.mockReset().mockResolvedValue({ items: [] });
   mocks.composioTriggersCreate.mockReset().mockResolvedValue({ triggerId: 'trg_default_1' });
   mocks.composioTriggersEnable.mockReset().mockResolvedValue({ status: 'success' });
+  mocks.composioTriggersDisable.mockReset().mockResolvedValue({ status: 'success' });
   mocks.composioConnectedAccountsGet.mockReset().mockResolvedValue(null);
   mocks.composioConnectedAccountsList.mockReset().mockResolvedValue({ items: [] });
 }
@@ -198,6 +202,11 @@ beforeEach(() => {
 import type { FastifyInstance } from 'fastify';
 import { prisma } from '../src/config/db';
 import { buildServer } from '../src/server';
+import { BULLMQ_PREFIX } from '../src/workers/queues';
+
+if (env.NODE_ENV !== 'test' || BULLMQ_PREFIX !== 'bull-test') {
+  throw new Error('Test suite must run with isolated NODE_ENV=test and bull-test queue prefix');
+}
 
 export async function createTestApp(): Promise<FastifyInstance> {
   const app = await buildServer();

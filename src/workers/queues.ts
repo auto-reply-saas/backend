@@ -1,6 +1,9 @@
 import { Queue, type JobsOptions } from 'bullmq';
+import { env } from '../config/env';
 import { createRedisConnection } from '../config/redis';
 import type { NormalizedChannelType, NormalizedProviderType } from '../adapters/types';
+
+export const BULLMQ_PREFIX = env.NODE_ENV === 'test' ? 'bull-test' : 'bull';
 
 export const QUEUE_NAMES = {
   INBOUND: 'inbound-queue',
@@ -62,21 +65,25 @@ const queueConnection = createRedisConnection('bullmq-queues');
 
 export const inboundQueue = new Queue<InboundJobData>(QUEUE_NAMES.INBOUND, {
   connection: queueConnection,
+  prefix: BULLMQ_PREFIX,
   defaultJobOptions,
 });
 
 export const aiReplyQueue = new Queue<AiReplyJobData>(QUEUE_NAMES.AI_REPLY, {
   connection: queueConnection,
+  prefix: BULLMQ_PREFIX,
   defaultJobOptions,
 });
 
 export const outboundQueue = new Queue<OutboundJobData>(QUEUE_NAMES.OUTBOUND, {
   connection: queueConnection,
+  prefix: BULLMQ_PREFIX,
   defaultJobOptions,
 });
 
 export const kbIngestQueue = new Queue<KbIngestJobData>(QUEUE_NAMES.KB_INGEST, {
   connection: queueConnection,
+  prefix: BULLMQ_PREFIX,
   defaultJobOptions: {
     ...defaultJobOptions,
     attempts: 2,
@@ -85,6 +92,7 @@ export const kbIngestQueue = new Queue<KbIngestJobData>(QUEUE_NAMES.KB_INGEST, {
 
 export const leadExtractQueue = new Queue<LeadExtractJobData>(QUEUE_NAMES.LEAD_EXTRACT, {
   connection: queueConnection,
+  prefix: BULLMQ_PREFIX,
   defaultJobOptions: {
     ...defaultJobOptions,
     attempts: 2,

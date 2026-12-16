@@ -7,6 +7,7 @@ const log = createLogger({ module: 'redis' });
 export function createRedisConnection(connectionName = 'default'): Redis {
   const client = new Redis(env.REDIS_URL, {
     connectionName,
+    ...(env.NODE_ENV === 'test' && !env.TEST_REDIS_URL ? { db: 1 } : {}),
     maxRetriesPerRequest: null,
     enableReadyCheck: false,
     retryStrategy(times) {

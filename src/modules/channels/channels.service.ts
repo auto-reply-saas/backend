@@ -281,6 +281,21 @@ export class ChannelsService {
           toolkit: validated.toolkit,
         };
 
+        let triggerMeta: Record<string, unknown> = {};
+        if (!existing.isActive || input.isActive === true || input.externalAccountId !== undefined) {
+          const triggerResult = await composioAdapter.ensureInboundTrigger({
+            workspaceId,
+            connectedAccountId: validated.connectedAccountId,
+            toolkit: validated.toolkit,
+          });
+          triggerMeta = {
+            triggerStatus: triggerResult.triggerStatus,
+            triggerSlug: triggerResult.triggerSlug,
+            triggerId: triggerResult.triggerId,
+            triggerError: triggerResult.triggerError,
+          };
+        }
+
         const nextMeta = {
           ...currentMeta,
           ...(input.metadata ?? {}),
@@ -288,6 +303,7 @@ export class ChannelsService {
           composioEntityId: workspaceId,
           composioConnectionId: validated.connectedAccountId,
           authConfigId: validated.authConfigId,
+          ...triggerMeta,
         };
 
         try {
@@ -314,6 +330,28 @@ export class ChannelsService {
           }
           throw err;
         }
+      } else if (input.isActive === false && existing.isActive && existing.externalAccountId) {
+        const composioAdapter = adapterRegistry.getAdapter(
+          existing.type,
+          'COMPOSIO',
+        ) as ComposioAdapter;
+        await composioAdapter.disableInboundTriggers({
+          connectedAccountId: existing.externalAccountId,
+        });
+        const deactivatedMeta = {
+          ...currentMeta,
+          ...(input.metadata ?? {}),
+          triggerStatus: 'DISABLED',
+        };
+        const updated = await prisma.channel.update({
+          where: { id: channelId },
+          data: {
+            name: input.name,
+            isActive: false,
+            metadata: deactivatedMeta as Prisma.InputJsonValue,
+          },
+        });
+        return sanitizeChannel(updated);
       }
     }
 
@@ -355,11 +393,26 @@ export class ChannelsService {
   public async remove(workspaceId: string, channelId: string) {
     const existing = await prisma.channel.findFirst({
       where: { id: channelId, workspaceId },
-      select: { id: true },
+      select: {
+        id: true,
+        provider: true,
+        type: true,
+        externalAccountId: true,
+      },
     });
 
     if (!existing) {
       throw new NotFoundError('Channel');
+    }
+
+    if (existing.provider === 'COMPOSIO' && existing.externalAccountId) {
+      const composioAdapter = adapterRegistry.getAdapter(
+        existing.type,
+        'COMPOSIO',
+      ) as ComposioAdapter;
+      await composioAdapter.disableInboundTriggers({
+        connectedAccountId: existing.externalAccountId,
+      });
     }
 
     await prisma.channel.delete({
@@ -457,20 +510,7 @@ export class ChannelsService {
       where: {
         workspaceId,
         provider: 'COMPOSIO',
-        OR: [
-          { externalAccountId: connectedAccountId },
-          {
-            AND: [
-              { type: finalType },
-              {
-                metadata: {
-                  path: ['toolkit'],
-                  equals: resolvedToolkit,
-                },
-              },
-            ],
-          },
-        ],
+        externalAccountId: connectedAccountId,
       },
     });
 

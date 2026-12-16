@@ -3,7 +3,7 @@ import { extractAndMergeLeadData } from '../ai/lead-extractor';
 import { createRedisConnection } from '../config/redis';
 import { emitToWorkspace } from '../realtime/dashboard.gateway';
 import { createLogger } from '../utils/logger';
-import { QUEUE_NAMES, type LeadExtractJobData } from './queues';
+import { BULLMQ_PREFIX, QUEUE_NAMES, type LeadExtractJobData } from './queues';
 
 const log = createLogger({ module: 'lead-extract-worker' });
 
@@ -37,6 +37,7 @@ export function createLeadExtractWorker(): Worker<LeadExtractJobData> {
     processLeadExtractJob,
     {
       connection,
+      prefix: BULLMQ_PREFIX,
       concurrency: 6,
     },
   );

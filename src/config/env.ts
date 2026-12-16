@@ -12,7 +12,9 @@ const envSchema = z.object({
     .default('info'),
 
   DATABASE_URL: z.string().min(1, 'DATABASE_URL is required'),
+  TEST_DATABASE_URL: z.string().optional().default(''),
   REDIS_URL: z.string().min(1).default('redis://localhost:6379'),
+  TEST_REDIS_URL: z.string().optional().default(''),
 
   JWT_SECRET: z.string().min(16, 'JWT_SECRET must be at least 16 characters'),
   JWT_EXPIRES_IN: z.string().default('7d'),
@@ -50,5 +52,23 @@ if (!parsed.success) {
   throw new Error(`Invalid environment configuration:\n${formatted}`);
 }
 
-export const env = parsed.data;
+const resolvedData = { ...parsed.data };
+
+if (resolvedData.NODE_ENV === 'test') {
+  if (resolvedData.TEST_DATABASE_URL) {
+    resolvedData.DATABASE_URL = resolvedData.TEST_DATABASE_URL;
+    process.env.DATABASE_URL = resolvedData.TEST_DATABASE_URL;
+  } else if (/(^|[._/@-])prod(uction)?([._/@-]|$)/i.test(resolvedData.DATABASE_URL)) {
+    throw new Error(
+      'Refusing to run tests against a production-looking DATABASE_URL. Configure TEST_DATABASE_URL for an isolated test database.',
+    );
+  }
+
+  if (resolvedData.TEST_REDIS_URL) {
+    resolvedData.REDIS_URL = resolvedData.TEST_REDIS_URL;
+    process.env.REDIS_URL = resolvedData.TEST_REDIS_URL;
+  }
+}
+
+export const env = resolvedData;
 export type Env = typeof env;

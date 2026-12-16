@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import type { FastifyInstance } from 'fastify';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { adapterRegistry } from '../src/adapters/registry';
 import { prisma } from '../src/config/db';
 import { env } from '../src/config/env';
 import { processInboundJob } from '../src/workers/inbound.worker';
@@ -459,5 +460,198 @@ describe('Composio Integration Security & Reliability Hardening', () => {
     });
     expect(gmailSaved).toBeTruthy();
     expect(gmailSaved?.conversation.channel.type).toBe('EMAIL');
+
+    // 4. Generic webhook for Instagram -> full inbound path (Channel -> Contact -> Conversation -> Message)
+    const igConnId = `conn_ig_sync_${suffix}`;
+    const igPayload = {
+      type: 'INSTAGRAM_NEW_MESSAGE',
+      metadata: {
+        connected_account_id: igConnId,
+      },
+      data: {
+        id: `ext_ig_generic_${suffix}`,
+        sender_id: `ig_user_${suffix}`,
+        senderName: 'Instagram Visitor',
+        text: 'DM via generic Composio webhook!',
+      },
+    };
+    const igHookRes = await sendSignedGenericWebhook(igPayload);
+    expect(igHookRes.statusCode).toBe(200);
+
+    const jobsAfterIg = await inboundQueue.getJobs([
+      'waiting',
+      'active',
+      'delayed',
+      'completed',
+    ]);
+    const igJob = jobsAfterIg.find((j) => j.data.externalAccountId === igConnId);
+    expect(igJob).toBeDefined();
+
+    await processInboundJob({ data: igJob!.data });
+
+    const igSaved = await prisma.message.findFirst({
+      where: {
+        workspaceId: workspaceAId,
+        externalMessageId: `ext_ig_generic_${suffix}`,
+      },
+      include: { conversation: { include: { channel: true, contact: true } } },
+    });
+    expect(igSaved).toBeTruthy();
+    expect(igSaved?.body).toBe('DM via generic Composio webhook!');
+    expect(igSaved?.conversation.channel.type).toBe('INSTAGRAM');
+    expect(igSaved?.conversation.contact.channelType).toBe('INSTAGRAM');
+  });
+
+  it('preserves existing channel and conversation history when syncing a second account of the same toolkit', async () => {
+    const firstConnId = `conn_wa_valid_${suffix}`;
+    const secondConnId = `conn_wa_second_${suffix}`;
+
+    const firstChannelBefore = await prisma.channel.findFirstOrThrow({
+      where: { workspaceId: workspaceAId, externalAccountId: firstConnId },
+      include: { _count: { select: { conversations: true } } },
+    });
+    expect(firstChannelBefore._count.conversations).toBeGreaterThan(0);
+
+    testMocks.composioConnectedAccountsGet.mockResolvedValueOnce({
+      id: secondConnId,
+      status: 'ACTIVE',
+      userId: workspaceAId,
+      toolkit: { slug: 'whatsapp' },
+      authConfig: { id: 'ac_wa_2' },
+    });
+    testMocks.composioTriggersListActive.mockResolvedValueOnce({ items: [] });
+    testMocks.composioTriggersCreate.mockResolvedValueOnce({ triggerId: 'trg_wa_2' });
+
+    const secondSync = await app.inject({
+      method: 'POST',
+      url: `/api/v1/workspaces/${workspaceAId}/channels/composio/sync`,
+      headers: { authorization: `Bearer ${tokenA}` },
+      payload: {
+        connectionId: secondConnId,
+        toolkit: 'whatsapp',
+        channelType: 'WHATSAPP',
+        displayName: 'Second WhatsApp Line',
+      },
+    });
+    expect(secondSync.statusCode).toBe(200);
+    const secondChannelId = secondSync.json<{ channel: { id: string } }>().channel.id;
+    expect(secondChannelId).not.toBe(firstChannelBefore.id);
+
+    const firstChannelAfter = await prisma.channel.findUniqueOrThrow({
+      where: { id: firstChannelBefore.id },
+      include: { _count: { select: { conversations: true } } },
+    });
+    expect(firstChannelAfter.externalAccountId).toBe(firstConnId);
+    expect(firstChannelAfter._count.conversations).toBe(
+      firstChannelBefore._count.conversations,
+    );
+  });
+
+  it('handles trigger disconnect/reconnection lifecycle and fails closed in sendMessage/executeAction on unverified accounts', async () => {
+    const igChannel = await prisma.channel.findFirstOrThrow({
+      where: { workspaceId: workspaceAId, externalAccountId: `conn_ig_sync_${suffix}` },
+    });
+
+    // Deactivate -> disables active trigger
+    testMocks.composioTriggersListActive.mockResolvedValueOnce({
+      items: [
+        {
+          id: 'trg_ig_1',
+          connectedAccountId: igChannel.externalAccountId!,
+          disabledAt: null,
+          triggerName: 'INSTAGRAM_NEW_MESSAGE',
+        },
+      ],
+    });
+    const deactivateRes = await app.inject({
+      method: 'PATCH',
+      url: `/api/v1/workspaces/${workspaceAId}/channels/${igChannel.id}`,
+      headers: { authorization: `Bearer ${tokenA}` },
+      payload: { isActive: false },
+    });
+    expect(deactivateRes.statusCode).toBe(200);
+    expect(testMocks.composioTriggersDisable).toHaveBeenCalledWith('trg_ig_1');
+    const deactivatedMeta = deactivateRes.json<{
+      channel: { isActive: boolean; metadata: Record<string, unknown> };
+    }>().channel;
+    expect(deactivatedMeta.isActive).toBe(false);
+    expect(deactivatedMeta.metadata.triggerStatus).toBe('DISABLED');
+
+    // Reconnect -> validates ownership & re-enables disabled trigger
+    testMocks.composioConnectedAccountsGet.mockResolvedValueOnce({
+      id: igChannel.externalAccountId!,
+      status: 'ACTIVE',
+      userId: workspaceAId,
+      toolkit: { slug: 'instagram' },
+    });
+    testMocks.composioTriggersListActive.mockResolvedValueOnce({
+      items: [
+        {
+          id: 'trg_ig_1',
+          connectedAccountId: igChannel.externalAccountId!,
+          disabledAt: '2026-12-16T00:00:00Z',
+          triggerName: 'INSTAGRAM_NEW_MESSAGE',
+        },
+      ],
+    });
+    const reconnectRes = await app.inject({
+      method: 'PATCH',
+      url: `/api/v1/workspaces/${workspaceAId}/channels/${igChannel.id}`,
+      headers: { authorization: `Bearer ${tokenA}` },
+      payload: { isActive: true },
+    });
+    expect(reconnectRes.statusCode).toBe(200);
+    expect(testMocks.composioTriggersEnable).toHaveBeenCalledWith('trg_ig_1');
+    const reconnectedMeta = reconnectRes.json<{
+      channel: { isActive: boolean; metadata: Record<string, unknown> };
+    }>().channel;
+    expect(reconnectedMeta.isActive).toBe(true);
+    expect(reconnectedMeta.metadata.triggerStatus).toBe('ACTIVE');
+
+    // Negative test: sendMessage and executeAction fail closed when account verification fails
+    const adapter = adapterRegistry.getAdapter('INSTAGRAM', 'COMPOSIO');
+    testMocks.composioConnectedAccountsGet.mockResolvedValueOnce(null);
+    await expect(
+      adapter.sendMessage(
+        {
+          conversationId: 'conv_test',
+          recipientExternalId: 'ig_user_1',
+          contentType: 'TEXT',
+          text: 'Should not send',
+        },
+        {
+          channelId: igChannel.id,
+          workspaceId: workspaceAId,
+          channelType: 'INSTAGRAM',
+          provider: 'COMPOSIO',
+          externalAccountId: igChannel.externalAccountId!,
+          config: { connectedAccountId: igChannel.externalAccountId! },
+        },
+      ),
+    ).rejects.toThrow(/not found or could not be verified/i);
+
+    testMocks.composioConnectedAccountsGet.mockResolvedValueOnce({
+      id: igChannel.externalAccountId!,
+      status: 'ACTIVE',
+      userId: workspaceBId,
+      toolkit: { slug: 'instagram' },
+    });
+    await expect(
+      adapter.executeAction(
+        {
+          actionName: 'INSTAGRAM_SEND_TEXT_MESSAGE',
+          params: { text: 'Should not execute' },
+        },
+        {
+          channelId: igChannel.id,
+          workspaceId: workspaceAId,
+          channelType: 'INSTAGRAM',
+          provider: 'COMPOSIO',
+          externalAccountId: igChannel.externalAccountId!,
+          config: { connectedAccountId: igChannel.externalAccountId! },
+        },
+      ),
+    ).rejects.toThrow(/belongs to another workspace/i);
+    expect(testMocks.composioToolsExecute).not.toHaveBeenCalled();
   });
 });

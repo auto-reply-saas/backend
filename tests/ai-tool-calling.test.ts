@@ -102,6 +102,13 @@ describe('Feature #2: Real AI Agent Tool Calling via Composio Bridge', () => {
   });
 
   it('dynamically loads workspace Composio tools, executes tool call, and persists executedActions metadata', async () => {
+    testMocks.composioConnectedAccountsGet.mockResolvedValueOnce({
+      id: `conn_cal_a_${suffix}`,
+      status: 'ACTIVE',
+      userId: workspaceAId,
+      toolkit: { slug: 'googlecalendar' },
+    });
+
     testMocks.composioToolsGetRaw.mockResolvedValueOnce([
       {
         slug: 'GOOGLECALENDAR_CREATE_EVENT',
@@ -277,6 +284,13 @@ describe('Feature #2: Real AI Agent Tool Calling via Composio Bridge', () => {
   });
 
   it('handles Composio tool execution errors gracefully without crashing and records FAILED status', async () => {
+    testMocks.composioConnectedAccountsGet.mockResolvedValueOnce({
+      id: `conn_cal_a_${suffix}`,
+      status: 'ACTIVE',
+      userId: workspaceAId,
+      toolkit: { slug: 'googlecalendar' },
+    });
+
     testMocks.composioToolsGetRaw.mockResolvedValueOnce([
       {
         slug: 'GOOGLECALENDAR_CREATE_EVENT',
@@ -409,5 +423,28 @@ describe('Feature #2: Real AI Agent Tool Calling via Composio Bridge', () => {
 
     expect(res.success).toBe(false);
     expect(res.error).toContain('does not match tool');
+  });
+
+  it('fails closed in executeWorkspaceTool when live account ownership cannot be verified', async () => {
+    testMocks.composioConnectedAccountsGet.mockResolvedValueOnce(null);
+
+    const composioAdapter = adapterRegistry.getAdapter('CUSTOM', 'COMPOSIO') as {
+      executeWorkspaceTool: (params: {
+        workspaceId: string;
+        toolName: string;
+        args: Record<string, unknown>;
+        connectionId?: string;
+      }) => Promise<{ success: boolean; output: unknown; error?: string }>;
+    };
+
+    const res = await composioAdapter.executeWorkspaceTool({
+      workspaceId: workspaceAId,
+      toolName: 'GOOGLECALENDAR_CREATE_EVENT',
+      args: { summary: 'Unverified account test' },
+    });
+
+    expect(res.success).toBe(false);
+    expect(res.error).toContain('not found or could not be verified');
+    expect(testMocks.composioToolsExecute).not.toHaveBeenCalled();
   });
 });

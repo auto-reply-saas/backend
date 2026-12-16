@@ -6,7 +6,7 @@ import { channelsService } from '../modules/channels/channels.service';
 import { isConversationAiActive } from '../modules/conversations/conversation-mode';
 import { emitToConversation } from '../realtime/dashboard.gateway';
 import { createLogger } from '../utils/logger';
-import { QUEUE_NAMES, type OutboundJobData } from './queues';
+import { BULLMQ_PREFIX, QUEUE_NAMES, type OutboundJobData } from './queues';
 
 const log = createLogger({ module: 'outbound-worker' });
 const OUTBOUND_LOCK_TTL_SECONDS = 60;
@@ -238,6 +238,7 @@ export function createOutboundWorker(): Worker<OutboundJobData> {
   const connection = createRedisConnection('worker-outbound');
   const worker = new Worker<OutboundJobData>(QUEUE_NAMES.OUTBOUND, processOutboundJob, {
     connection,
+    prefix: BULLMQ_PREFIX,
     concurrency: 10,
   });
 

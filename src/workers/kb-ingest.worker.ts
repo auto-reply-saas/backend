@@ -3,7 +3,7 @@ import { ragService } from '../ai/rag.service';
 import { createRedisConnection } from '../config/redis';
 import { emitToWorkspace } from '../realtime/dashboard.gateway';
 import { createLogger } from '../utils/logger';
-import { QUEUE_NAMES, type KbIngestJobData } from './queues';
+import { BULLMQ_PREFIX, QUEUE_NAMES, type KbIngestJobData } from './queues';
 
 const log = createLogger({ module: 'kb-ingest-worker' });
 
@@ -22,6 +22,7 @@ export function createKbIngestWorker(): Worker<KbIngestJobData> {
   const connection = createRedisConnection('worker-kb-ingest');
   const worker = new Worker<KbIngestJobData>(QUEUE_NAMES.KB_INGEST, processKbIngestJob, {
     connection,
+    prefix: BULLMQ_PREFIX,
     concurrency: 4,
   });
 

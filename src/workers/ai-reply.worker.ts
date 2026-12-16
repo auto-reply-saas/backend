@@ -2,7 +2,7 @@ import { Worker, type Job } from 'bullmq';
 import { agentRunner } from '../ai/agent.runner';
 import { createRedisConnection } from '../config/redis';
 import { createLogger } from '../utils/logger';
-import { QUEUE_NAMES, type AiReplyJobData } from './queues';
+import { BULLMQ_PREFIX, QUEUE_NAMES, type AiReplyJobData } from './queues';
 
 const log = createLogger({ module: 'ai-reply-worker' });
 
@@ -16,6 +16,7 @@ export function createAiReplyWorker(): Worker<AiReplyJobData> {
   const connection = createRedisConnection('worker-ai-reply');
   const worker = new Worker<AiReplyJobData>(QUEUE_NAMES.AI_REPLY, processAiReplyJob, {
     connection,
+    prefix: BULLMQ_PREFIX,
     concurrency: 8,
   });
 
