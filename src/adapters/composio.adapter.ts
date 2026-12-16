@@ -1,0 +1,651 @@
+import crypto from 'node:crypto';
+import type { Composio as ComposioClientType } from '@composio/core';
+import type { Channel } from '@prisma/client';
+import type { AiToolDefinition } from '../ai/providers/groq.provider';
+import { prisma } from '../config/db';
+import { env } from '../config/env';
+import { verifyHmacSha256 } from '../utils/crypto';
+import { BadRequestError, ExternalServiceError } from '../utils/errors';
+import { createLogger } from '../utils/logger';
+import {
+  type AdapterActionInput,
+  type AdapterActionResult,
+  type AdapterContext,
+  type ChannelAdapter,
+  type NormalizedChannelType,
+  type NormalizedContentType,
+  type OutboundSendResult,
+  type UnifiedInboundMessage,
+  type UnifiedOutboundMessage,
+  type WebhookVerifyInput,
+  type WebhookVerifyResult,
+} from './types';
+
+const log = createLogger({ module: 'composio-adapter' });
+
+let composioPromise: Promise<ComposioClientType> | null = null;
+
+async function getComposioClient(): Promise<ComposioClientType> {
+  if (!env.COMPOSIO_API_KEY) {
+    throw new ExternalServiceError('Composio', 'COMPOSIO_API_KEY is not configured');
+  }
+
+  if (!composioPromise) {
+    composioPromise = import('@composio/core').then(({ Composio }) => {
+      return new Composio({ apiKey: env.COMPOSIO_API_KEY });
+    });
+  }
+
+  return composioPromise;
+}
+
+function getHeader(
+  headers: Record<string, string | string[] | undefined>,
+  key: string,
+): string {
+  const val = headers[key] ?? headers[key.toLowerCase()];
+  if (Array.isArray(val)) return val[0] ?? '';
+  return val ?? '';
+}
+
+interface ComposioTriggerEnvelope {
+  type?: string;
+  triggerSlug?: string;
+  data?: Record<string, unknown>;
+  payload?: Record<string, unknown>;
+  metadata?: {
+    trigger_slug?: string;
+    connected_account_id?: string;
+    connection_id?: string;
+  };
+}
+
+function pickString(obj: Record<string, unknown>, keys: string[]): string | undefined {
+  for (const key of keys) {
+    const val = obj[key];
+    if (typeof val === 'string' && val.trim().length > 0) {
+      return val;
+    }
+  }
+  return undefined;
+}
+
+function resolveDefaultSendAction(
+  channelType: NormalizedChannelType,
+  context: AdapterContext,
+): string {
+  if (typeof context.config.sendActionSlug === 'string' && context.config.sendActionSlug) {
+    return context.config.sendActionSlug;
+  }
+
+  switch (channelType) {
+    case 'WHATSAPP':
+      return 'WHATSAPP_SEND_MESSAGE';
+    case 'INSTAGRAM':
+      return 'INSTAGRAM_SEND_TEXT_MESSAGE';
+    case 'EMAIL':
+      return 'GMAIL_SEND_EMAIL';
+    default:
+      return 'COMPOSIO_SEND_MESSAGE';
+  }
+}
+
+const MAX_AGENT_TOOLS = 20;
+
+function resolveChannelToolkitSlug(channel: Pick<Channel, 'type' | 'metadata'>): string | null {
+  const meta =
+    channel.metadata && typeof channel.metadata === 'object'
+      ? (channel.metadata as Record<string, unknown>)
+      : {};
+  if (typeof meta.toolkit === 'string' && meta.toolkit.trim().length > 0) {
+    return meta.toolkit.trim().toLowerCase();
+  }
+  switch (channel.type) {
+    case 'WHATSAPP':
+      return 'whatsapp';
+    case 'INSTAGRAM':
+      return 'instagram';
+    case 'EMAIL':
+      return 'gmail';
+    default:
+      return null;
+  }
+}
+
+function resolveChannelConnectionId(
+  channel: Pick<Channel, 'externalAccountId' | 'metadata'>,
+): string | undefined {
+  const meta =
+    channel.metadata && typeof channel.metadata === 'object'
+      ? (channel.metadata as Record<string, unknown>)
+      : {};
+  if (typeof meta.composioConnectionId === 'string' && meta.composioConnectionId.trim()) {
+    return meta.composioConnectionId.trim();
+  }
+  return channel.externalAccountId ?? undefined;
+}
+
+function inferToolkitPrefixFromToolName(toolName: string): string {
+  const upper = toolName.trim().toUpperCase();
+  const idx = upper.indexOf('_');
+  if (idx <= 0) return upper.toLowerCase();
+  return upper.slice(0, idx).toLowerCase();
+}
+
+export class ComposioAdapter implements ChannelAdapter {
+  public readonly name = 'composio-bridge';
+
+  public async getWorkspaceAgentTools(workspaceId: string): Promise<AiToolDefinition[]> {
+    if (!env.COMPOSIO_API_KEY) {
+      return [];
+    }
+
+    const channels = await prisma.channel.findMany({
+      where: {
+        workspaceId,
+        provider: 'COMPOSIO',
+        isActive: true,
+      },
+      select: {
+        id: true,
+        type: true,
+        metadata: true,
+      },
+    });
+
+    const toolkits = Array.from(
+      new Set(
+        channels
+          .map((ch) => resolveChannelToolkitSlug(ch))
+          .filter((slug): slug is string => Boolean(slug)),
+      ),
+    );
+
+    if (toolkits.length === 0) {
+      return [];
+    }
+
+    try {
+      const composio = await getComposioClient();
+      const rawTools = await composio.tools.getRawComposioTools({
+        toolkits,
+        limit: MAX_AGENT_TOOLS,
+      });
+
+      return rawTools.slice(0, MAX_AGENT_TOOLS).map((tool) => ({
+        name: tool.slug,
+        description: tool.description || tool.name || tool.slug,
+        parameters:
+          tool.inputParameters && typeof tool.inputParameters === 'object'
+            ? (tool.inputParameters as Record<string, unknown>)
+            : { type: 'object', properties: {} },
+      }));
+    } catch (err) {
+      log.warn(
+        {
+          workspaceId,
+          toolkits,
+          err: err instanceof Error ? err.message : err,
+        },
+        'Failed to fetch dynamic Composio tools for workspace; continuing with built-in tools',
+      );
+      return [];
+    }
+  }
+
+  public async executeWorkspaceTool(params: {
+    workspaceId: string;
+    toolName: string;
+    args: Record<string, unknown>;
+    connectionId?: string;
+  }): Promise<{ success: boolean; output: unknown; error?: string }> {
+    const channels = await prisma.channel.findMany({
+      where: {
+        workspaceId: params.workspaceId,
+        provider: 'COMPOSIO',
+        isActive: true,
+      },
+      select: {
+        id: true,
+        type: true,
+        externalAccountId: true,
+        metadata: true,
+      },
+    });
+
+    if (channels.length === 0) {
+      return {
+        success: false,
+        output: null,
+        error: 'No active Composio integrations connected for this workspace',
+      };
+    }
+
+    const toolkitToConnection = new Map<string, string | undefined>();
+    const ownedConnectionIds = new Set<string>();
+
+    for (const ch of channels) {
+      const slug = resolveChannelToolkitSlug(ch);
+      const connId = resolveChannelConnectionId(ch);
+      if (connId) {
+        ownedConnectionIds.add(connId);
+      }
+      if (slug) {
+        toolkitToConnection.set(slug, connId);
+      }
+    }
+
+    if (params.connectionId && !ownedConnectionIds.has(params.connectionId)) {
+      return {
+        success: false,
+        output: null,
+        error: 'Unauthorized: connectionId does not belong to this workspace',
+      };
+    }
+
+    const inferredToolkit = inferToolkitPrefixFromToolName(params.toolName);
+    if (!toolkitToConnection.has(inferredToolkit)) {
+      return {
+        success: false,
+        output: null,
+        error: `Unauthorized: workspace does not own an active "${inferredToolkit}" integration for tool "${params.toolName}"`,
+      };
+    }
+
+    const connectedAccountId =
+      params.connectionId ?? toolkitToConnection.get(inferredToolkit);
+
+    try {
+      const composio = await getComposioClient();
+      const result = await composio.tools.execute(params.toolName, {
+        userId: params.workspaceId,
+        connectedAccountId,
+        arguments: params.args,
+        dangerouslySkipVersionCheck: true,
+      });
+
+      if (!result.successful) {
+        return {
+          success: false,
+          output: result.data ?? null,
+          error: result.error ?? `Tool "${params.toolName}" execution failed`,
+        };
+      }
+
+      return {
+        success: true,
+        output: result.data ?? { ok: true },
+      };
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Composio tool execution error';
+      log.warn(
+        { workspaceId: params.workspaceId, toolName: params.toolName, err: message },
+        'Composio workspace tool execution failed',
+      );
+      return {
+        success: false,
+        output: null,
+        error: message,
+      };
+    }
+  }
+
+  public async verifyWebhook(
+    input: WebhookVerifyInput,
+    context?: AdapterContext,
+  ): Promise<WebhookVerifyResult> {
+    if (input.method === 'GET') {
+      return { valid: true };
+    }
+
+    const secret =
+      (typeof context?.config.webhookSecret === 'string' && context.config.webhookSecret) ||
+      env.COMPOSIO_WEBHOOK_SECRET;
+
+    if (!secret) {
+      return { valid: true };
+    }
+
+    const signature = getHeader(input.headers, 'webhook-signature');
+    const id = getHeader(input.headers, 'webhook-id');
+    const timestamp = getHeader(input.headers, 'webhook-timestamp');
+
+    if (signature && id && timestamp && env.COMPOSIO_API_KEY) {
+      try {
+        const composio = await getComposioClient();
+        const rawPayload = Buffer.isBuffer(input.rawBody)
+          ? input.rawBody.toString('utf8')
+          : input.rawBody;
+
+        await composio.triggers.verifyWebhook({
+          payload: rawPayload,
+          signature,
+          id,
+          timestamp,
+          secret,
+        });
+        return { valid: true };
+      } catch (err) {
+        log.warn({ err }, 'Composio SDK trigger signature verification failed');
+        return { valid: false, reason: 'Invalid Composio webhook signature' };
+      }
+    }
+
+    const fallbackSig =
+      getHeader(input.headers, 'x-composio-signature') ||
+      getHeader(input.headers, 'x-webhook-signature');
+
+    const valid = verifyHmacSha256(input.rawBody, fallbackSig, secret);
+    return valid
+      ? { valid: true }
+      : { valid: false, reason: 'Invalid Composio HMAC webhook signature' };
+  }
+
+  public async parseInbound(
+    payload: unknown,
+    context: AdapterContext,
+  ): Promise<UnifiedInboundMessage[]> {
+    if (!payload || typeof payload !== 'object') {
+      return [];
+    }
+
+    const envelope = payload as ComposioTriggerEnvelope;
+    const data = envelope.data ?? envelope.payload ?? (payload as Record<string, unknown>);
+
+    const contactExternalId =
+      pickString(data, [
+        'from',
+        'senderId',
+        'sender_id',
+        'senderEmail',
+        'sender_email',
+        'phone',
+        'wa_id',
+        'user_id',
+        'threadId',
+      ]) ?? 'unknown';
+
+    const text =
+      pickString(data, ['text', 'body', 'message', 'snippet', 'subject', 'caption']) ?? '';
+
+    const mediaRemoteUrl = pickString(data, [
+      'mediaUrl',
+      'media_url',
+      'attachmentUrl',
+      'attachment_url',
+      'fileUrl',
+    ]);
+
+    if (!text && !mediaRemoteUrl) {
+      return [];
+    }
+
+    const rawContentType = (
+      pickString(data, ['contentType', 'content_type', 'mediaType', 'type']) ?? 'TEXT'
+    ).toUpperCase();
+
+    const contentType: NormalizedContentType =
+      rawContentType === 'IMAGE' ||
+      rawContentType === 'AUDIO' ||
+      rawContentType === 'VIDEO' ||
+      rawContentType === 'DOCUMENT'
+        ? rawContentType
+        : mediaRemoteUrl
+          ? 'DOCUMENT'
+          : 'TEXT';
+
+    const externalMessageId =
+      pickString(data, ['messageId', 'message_id', 'id', 'mid']) ??
+      `comp_${crypto.randomUUID()}`;
+
+    const externalAccountId =
+      envelope.metadata?.connected_account_id ??
+      envelope.metadata?.connection_id ??
+      pickString(data, ['connectedAccountId', 'connectionId']) ??
+      context.externalAccountId ??
+      undefined;
+
+    return [
+      {
+        externalMessageId,
+        channelType: context.channelType,
+        externalAccountId,
+        contactExternalId,
+        contactName: pickString(data, ['senderName', 'sender_name', 'name', 'fromName']),
+        contactEmail: pickString(data, ['senderEmail', 'sender_email', 'email']),
+        contactPhone: pickString(data, ['phone', 'fromPhone', 'wa_id']),
+        contentType,
+        text: text || `[${contentType.toLowerCase()}]`,
+        mediaRemoteUrl,
+        mediaMimeType: pickString(data, ['mimeType', 'mime_type']),
+        mediaFilename: pickString(data, ['filename', 'file_name']),
+        timestamp: new Date(),
+        rawPayload: payload as Record<string, unknown>,
+      },
+    ];
+  }
+
+  public async sendMessage(
+    message: UnifiedOutboundMessage,
+    context: AdapterContext,
+  ): Promise<OutboundSendResult> {
+    const composio = await getComposioClient();
+    const actionSlug = resolveDefaultSendAction(context.channelType, context);
+    const composioUserId =
+      (typeof context.config.composioUserId === 'string' && context.config.composioUserId) ||
+      context.workspaceId;
+
+    const connectedAccountId =
+      (typeof context.config.connectedAccountId === 'string' &&
+        context.config.connectedAccountId) ||
+      context.externalAccountId ||
+      undefined;
+
+    const actionArguments: Record<string, unknown> =
+      context.channelType === 'EMAIL'
+        ? {
+            recipient_email: message.recipientExternalId,
+            to: message.recipientExternalId,
+            subject:
+              (typeof message.metadata?.subject === 'string' && message.metadata.subject) ||
+              'Support Reply',
+            body: message.text,
+          }
+        : {
+            to: message.recipientExternalId,
+            recipient_id: message.recipientExternalId,
+            text: message.text,
+            body: message.text,
+            ...(message.mediaUrl ? { media_url: message.mediaUrl } : {}),
+          };
+
+    const result = await composio.tools.execute(actionSlug, {
+      userId: composioUserId,
+      connectedAccountId,
+      arguments: actionArguments,
+      dangerouslySkipVersionCheck: true,
+    });
+
+    if (!result.successful) {
+      throw new ExternalServiceError(
+        'Composio',
+        result.error ?? `Failed executing ${actionSlug}`,
+        result,
+      );
+    }
+
+    const responseData = (result.data ?? {}) as Record<string, unknown>;
+    const externalMessageId =
+      pickString(responseData, ['id', 'messageId', 'message_id']) ??
+      `comp_out_${crypto.randomUUID()}`;
+
+    return {
+      externalMessageId,
+      delivered: true,
+      rawResponse: responseData,
+    };
+  }
+
+  public async executeAction(
+    action: AdapterActionInput,
+    context: AdapterContext,
+  ): Promise<AdapterActionResult> {
+    const composio = await getComposioClient();
+    const composioUserId =
+      action.entityId ??
+      ((typeof context.config.composioUserId === 'string' && context.config.composioUserId) ||
+        context.workspaceId);
+
+    if (action.actionName === 'COMPOSIO_CREATE_CONNECT_LINK') {
+      const toolkit =
+        typeof action.params.toolkit === 'string'
+          ? action.params.toolkit.trim().toLowerCase()
+          : '';
+      const redirectUrl =
+        typeof action.params.redirectUrl === 'string' ? action.params.redirectUrl : '';
+
+      if (!toolkit || !redirectUrl) {
+        throw new BadRequestError('toolkit and redirectUrl are required for Connect Link');
+      }
+
+      try {
+        const configs = await composio.authConfigs.list({ toolkit });
+        const enabledConfig = configs.items.find(
+          (item) => !item.status || item.status === 'ENABLED',
+        );
+
+        const connectionRequest = enabledConfig
+          ? await composio.connectedAccounts.link(composioUserId, enabledConfig.id, {
+              callbackUrl: redirectUrl,
+            })
+          : await (async () => {
+              const session = await composio.create(composioUserId, {
+                toolkits: [toolkit],
+              });
+              return session.authorize(toolkit, { callbackUrl: redirectUrl });
+            })();
+
+        if (!connectionRequest.redirectUrl) {
+          throw new BadRequestError(
+            `Composio did not return a Connect Link URL for "${toolkit}". Please verify its Auth Config in your Composio dashboard (https://app.composio.dev).`,
+          );
+        }
+
+        return {
+          success: true,
+          data: {
+            redirectUrl: connectionRequest.redirectUrl,
+            connectionRequestId: connectionRequest.id,
+          },
+        };
+      } catch (err) {
+        if (err instanceof BadRequestError) {
+          throw err;
+        }
+        const rawMessage = err instanceof Error ? err.message : String(err);
+        log.warn(
+          { toolkit, workspaceId: context.workspaceId, err: rawMessage },
+          'Failed to create Composio Hosted Connect Link',
+        );
+        throw new BadRequestError(
+          `Integration "${toolkit}" needs an active Auth Config in your Composio dashboard (https://app.composio.dev -> Auth Configs) before connecting. Details: ${rawMessage}`,
+        );
+      }
+    }
+
+    if (action.actionName === 'COMPOSIO_SYNC_CONNECTION') {
+      const toolkit =
+        typeof action.params.toolkit === 'string'
+          ? action.params.toolkit.trim().toLowerCase()
+          : undefined;
+      const connectionId =
+        typeof action.params.connectionId === 'string' && action.params.connectionId.trim()
+          ? action.params.connectionId.trim()
+          : undefined;
+
+      const listRes = await composio.connectedAccounts.list({
+        userIds: [composioUserId],
+        ...(toolkit ? { toolkitSlugs: [toolkit] } : {}),
+        statuses: ['ACTIVE'],
+        orderBy: 'updated_at',
+        limit: 20,
+      });
+
+      let matched =
+        (connectionId
+          ? listRes.items.find((item) => item.id === connectionId)
+          : undefined) ?? listRes.items[0];
+
+      if (!matched && connectionId) {
+        const fetched = await composio.connectedAccounts.get(connectionId).catch(() => null);
+        if (fetched && fetched.status === 'ACTIVE') {
+          matched = fetched;
+        }
+      }
+
+      if (!matched) {
+        throw new BadRequestError(
+          toolkit
+            ? `No ACTIVE Composio connection found for "${toolkit}". Please complete authorization and try again.`
+            : 'No ACTIVE Composio connection found for this workspace.',
+        );
+      }
+
+      const resolvedToolkit = matched.toolkit?.slug ?? toolkit ?? 'custom';
+      const defaultTriggerSlug =
+        resolvedToolkit === 'whatsapp'
+          ? 'WHATSAPP_NEW_MESSAGE'
+          : resolvedToolkit === 'instagram'
+            ? 'INSTAGRAM_NEW_MESSAGE'
+            : resolvedToolkit === 'gmail'
+              ? 'GMAIL_NEW_GMAIL_MESSAGE'
+              : undefined;
+
+      if (defaultTriggerSlug) {
+        await composio.triggers
+          .create(composioUserId, defaultTriggerSlug, {
+            connectedAccountId: matched.id,
+          })
+          .catch((triggerErr: unknown) => {
+            log.debug(
+              {
+                toolkit: resolvedToolkit,
+                triggerSlug: defaultTriggerSlug,
+                err: triggerErr instanceof Error ? triggerErr.message : triggerErr,
+              },
+              'Optional Composio trigger setup skipped or already active',
+            );
+          });
+      }
+
+      return {
+        success: true,
+        data: {
+          connectedAccountId: matched.id,
+          toolkit: resolvedToolkit,
+          authConfigId: matched.authConfig?.id ?? null,
+          status: matched.status,
+          composioEntityId: composioUserId,
+        },
+      };
+    }
+
+    const connectedAccountId =
+      (typeof context.config.connectedAccountId === 'string' &&
+        context.config.connectedAccountId) ||
+      context.externalAccountId ||
+      undefined;
+
+    const result = await composio.tools.execute(action.actionName, {
+      userId: composioUserId,
+      connectedAccountId,
+      arguments: action.params,
+      dangerouslySkipVersionCheck: true,
+    });
+
+    return {
+      success: result.successful,
+      data: (result.data ?? { error: result.error }) as Record<string, unknown>,
+    };
+  }
+}

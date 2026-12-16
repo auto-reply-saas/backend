@@ -1,0 +1,105 @@
+import { Queue, type JobsOptions } from 'bullmq';
+import { createRedisConnection } from '../config/redis';
+import type { NormalizedChannelType, NormalizedProviderType } from '../adapters/types';
+
+export const QUEUE_NAMES = {
+  INBOUND: 'inbound-queue',
+  AI_REPLY: 'ai-reply-queue',
+  OUTBOUND: 'outbound-queue',
+  KB_INGEST: 'kb-ingest-queue',
+  LEAD_EXTRACT: 'lead-extract-queue',
+} as const;
+
+export interface InboundJobData {
+  workspaceId?: string;
+  channelId?: string;
+  channelType: NormalizedChannelType;
+  provider: NormalizedProviderType;
+  externalAccountId?: string;
+  rawPayload: unknown;
+  receivedAt: string;
+}
+
+export interface AiReplyJobData {
+  workspaceId: string;
+  conversationId: string;
+  triggerMessageId: string;
+}
+
+export interface OutboundJobData {
+  workspaceId: string;
+  conversationId: string;
+  messageId: string;
+}
+
+export interface KbIngestJobData {
+  workspaceId: string;
+  documentId: string;
+}
+
+export interface LeadExtractJobData {
+  workspaceId: string;
+  conversationId: string;
+  contactId: string;
+}
+
+const defaultJobOptions: JobsOptions = {
+  attempts: 3,
+  backoff: {
+    type: 'exponential',
+    delay: 2000,
+  },
+  removeOnComplete: {
+    count: 500,
+    age: 3600 * 24,
+  },
+  removeOnFail: {
+    count: 1000,
+  },
+};
+
+const queueConnection = createRedisConnection('bullmq-queues');
+
+export const inboundQueue = new Queue<InboundJobData>(QUEUE_NAMES.INBOUND, {
+  connection: queueConnection,
+  defaultJobOptions,
+});
+
+export const aiReplyQueue = new Queue<AiReplyJobData>(QUEUE_NAMES.AI_REPLY, {
+  connection: queueConnection,
+  defaultJobOptions,
+});
+
+export const outboundQueue = new Queue<OutboundJobData>(QUEUE_NAMES.OUTBOUND, {
+  connection: queueConnection,
+  defaultJobOptions,
+});
+
+export const kbIngestQueue = new Queue<KbIngestJobData>(QUEUE_NAMES.KB_INGEST, {
+  connection: queueConnection,
+  defaultJobOptions: {
+    ...defaultJobOptions,
+    attempts: 2,
+  },
+});
+
+export const leadExtractQueue = new Queue<LeadExtractJobData>(QUEUE_NAMES.LEAD_EXTRACT, {
+  connection: queueConnection,
+  defaultJobOptions: {
+    ...defaultJobOptions,
+    attempts: 2,
+  },
+});
+
+export async function closeQueues(): Promise<void> {
+  await Promise.allSettled([
+    inboundQueue.close(),
+    aiReplyQueue.close(),
+    outboundQueue.close(),
+    kbIngestQueue.close(),
+    leadExtractQueue.close(),
+  ]);
+  if (queueConnection.status !== 'end') {
+    await queueConnection.quit();
+  }
+}

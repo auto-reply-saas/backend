@@ -1,0 +1,50 @@
+{
+  "name": "omnichannel-inbox-backend",
+  "version": "1.0.0",
+  "description": "Production-ready AI-Powered Omnichannel Unified Inbox SaaS Backend",
+  "main": "dist/server.js",
+  "scripts": {
+    "dev:server": "tsx watch src/server.ts",
+    "dev:worker": "tsx watch src/worker.ts",
+    "build": "tsc",
+    "start:server": "node dist/server.js",
+    "start:worker": "node dist/worker.js",
+    "prisma:generate": "prisma generate",
+    "prisma:migrate": "prisma migrate dev",
+    "prisma:push": "prisma db push",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "test:watch": "vitest"
+  },
+  "dependencies": {
+    "@composio/core": "^0.35.0",
+    "@fastify/cors": "^11.0.0",
+    "@fastify/helmet": "^13.0.0",
+    "@fastify/jwt": "^10.0.0",
+    "@fastify/multipart": "^9.0.0",
+    "@fastify/rate-limit": "^10.0.0",
+    "@fastify/static": "^11.0.0",
+    "@prisma/client": "^6.16.0",
+    "@socket.io/redis-adapter": "^8.3.0",
+    "bullmq": "^5.58.0",
+    "cloudinary": "^2.7.0",
+    "dotenv": "^16.4.7",
+    "fastify": "^5.4.0",
+    "groq-sdk": "^1.6.0",
+    "ioredis": "^5.6.0",
+    "openai": "^7.76.0",
+    "pdf-parse": "^1.1.1",
+    "pino": "^9.7.0",
+    "socket.io": "^4.8.1",
+    "zod": "^4.1.13"
+  },
+  "devDependencies": {
+    "@types/node": "^22.15.0",
+    "@types/pdf-parse": "^1.1.4",
+    "prisma": "^6.16.0",
+    "socket.io-client": "^4.8.4",
+    "tsx": "^4.20.0",
+    "typescript": "^5.8.3",
+    "vitest": "^5.1.2"
+  }
+}
